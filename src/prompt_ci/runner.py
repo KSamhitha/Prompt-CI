@@ -1,0 +1,228 @@
+"""Runs a suite: concurrency limit, per-call timeout, cache, cost guard. Also builds the dry-run plan."""
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from prompt_ci.cache import Cache, cache_key
+from prompt_ci.checks import run_checks
+from prompt_ci.pricing import budget_cost
+from prompt_ci.suite import Case, PromptTarget, Suite
+from prompt_ci.targets import CallResult, PromptCaller, TargetError, call_python, load_function, make_anthropic_caller
+from prompt_ci.template import TemplateError
+
+logger = logging.getLogger("prompt_ci")
+
+DEFAULT_CONCURRENCY = 5
+DEFAULT_TIMEOUT_S = 60.0
+DEFAULT_MAX_COST = 1.00
+
+
+@dataclass
+class Result:
+    test_id: str
+    status: str  # "ok" | "error" | "skipped"
+    output: str | dict | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float | None = 0.0
+    latency_ms: int = 0
+    model: str | None = None
+    cached: bool = False
+    error: str | None = None
+    checks: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RunReport:
+    suite_name: str
+    results: list[Result]
+    wall_time_s: float
+    max_cost: float
+    stopped_by_cost: bool
+
+    @property
+    def total_cost(self) -> float:
+        return sum(r.cost_usd or 0.0 for r in self.results)
+
+    def count(self, status: str) -> int:
+        return sum(r.status == status for r in self.results)
+
+    @property
+    def cached(self) -> int:
+        return sum(r.cached for r in self.results)
+
+
+class UnknownTestError(ValueError):
+    pass
+
+
+def select_tests(suite: Suite, only: list[str] | None) -> list[Case]:
+    if not only:
+        return list(suite.tests)
+    ids = {t.id for t in suite.tests}
+    unknown = [o for o in only if o not in ids]
+    if unknown:
+        raise UnknownTestError(f"--only: no test with id {', '.join(map(repr, unknown))} (known: {', '.join(sorted(ids))})")
+    wanted = set(only)
+    return [t for t in suite.tests if t.id in wanted]
+
+
+# --- dry run ---------------------------------------------------------------------------------------
+
+
+@dataclass
+class PlanItem:
+    test_id: str
+    cache: str  # "hit" | "miss" | "miss (--no-cache)" | "error"
+    key: str | None = None
+    error: str | None = None
+
+
+def plan(suite: Suite, cache: Cache, *, use_cache: bool = True, only: list[str] | None = None) -> list[PlanItem]:
+    """What a run would do. Reads the cache index only: no model call, no import of the target."""
+    items = []
+    for case in select_tests(suite, only):
+        try:
+            key = cache_key(suite, case)
+        except (TemplateError, OSError) as e:
+            items.append(PlanItem(case.id, "error", error=str(e)))
+            continue
+        if not use_cache:
+            status = "miss (--no-cache)"
+        else:
+            status = "hit" if cache.has(key) else "miss"
+        items.append(PlanItem(case.id, status, key))
+    return items
+
+
+# --- run -------------------------------------------------------------------------------------------
+
+
+class _Runner:
+    def __init__(self, suite: Suite, cache: Cache, *, use_cache: bool, max_cost: float, timeout: float,
+                 concurrency: int, prompt_caller: PromptCaller | None,
+                 on_result: Callable[[Result], None] | None):
+        self.suite = suite
+        self.cache = cache
+        self.use_cache = use_cache
+        self.max_cost = max_cost
+        self.timeout = timeout
+        self.sem = asyncio.Semaphore(max(1, concurrency))
+        self.prompt_caller = prompt_caller
+        self.on_result = on_result
+        self.spent = 0.0  # charged against --max-cost (unpriced models count at the top price)
+        self.stopped = False
+        self._fn = None
+        self._fn_error: str | None = None
+        self._fn_lock = asyncio.Lock()
+
+    async def _python_fn(self):
+        async with self._fn_lock:
+            if self._fn is None and self._fn_error is None:
+                try:
+                    self._fn = load_function(self.suite)
+                except TargetError as e:
+                    self._fn_error = str(e)
+        if self._fn_error:
+            raise TargetError(self._fn_error)
+        return self._fn
+
+    async def _call(self, case: Case, prompt: str | None) -> CallResult:
+        target = self.suite.target
+        if isinstance(target, PromptTarget):
+            if self.prompt_caller is None:
+                self.prompt_caller = make_anthropic_caller()
+            try:
+                result = await asyncio.wait_for(self.prompt_caller(target, prompt, self.timeout), self.timeout)
+            except TimeoutError:
+                result = CallResult(None, cost_usd=None, model=target.model,
+                                    error=f"timed out after {self.timeout:g}s", timed_out=True)
+            except Exception as e:  # e.g. no credentials: recorded, the run goes on
+                result = CallResult(None, cost_usd=None, model=target.model, error=f"{type(e).__name__}: {e}")
+            return result
+        try:
+            fn = await self._python_fn()
+        except TargetError as e:
+            return CallResult(None, cost_usd=None, error=str(e))
+        return await call_python(fn, self.suite.input_for(case), self.suite.vars_for(case), self.timeout)
+
+    def _charge(self, call: CallResult) -> float:
+        """What a finished call counts against --max-cost."""
+        if call.cost_usd is not None:
+            return call.cost_usd
+        target = self.suite.target
+        if call.timed_out and isinstance(target, PromptTarget):
+            # A timed-out request may still be billed in full; count its worst case.
+            return budget_cost(target.model, 0, target.max_tokens)
+        return budget_cost(call.model, call.input_tokens, call.output_tokens)
+
+    async def run_one(self, case: Case) -> Result:
+        async with self.sem:
+            result = await self._run_one(case)
+        result.checks = run_checks(self.suite.checks_for(case), result.output)
+        logger.info("test=%s status=%s model=%s in=%d out=%d cost=%s latency_ms=%d cached=%s error=%s",
+                    result.test_id, result.status, result.model, result.input_tokens, result.output_tokens,
+                    result.cost_usd, result.latency_ms, result.cached, result.error)
+        if self.on_result:
+            self.on_result(result)
+        return result
+
+    async def _run_one(self, case: Case) -> Result:
+        start = time.perf_counter()
+        elapsed = lambda: int((time.perf_counter() - start) * 1000)  # noqa: E731
+        prompt = None
+        try:
+            if isinstance(self.suite.target, PromptTarget):
+                prompt = self.suite.render_prompt(case)
+            key = cache_key(self.suite, case, prompt)
+        except (TemplateError, OSError) as e:
+            return Result(case.id, "error", error=str(e), latency_ms=elapsed())
+
+        if self.use_cache:
+            entry = self.cache.get(key)
+            if entry is not None:
+                return Result(case.id, "ok", output=entry.get("output"), input_tokens=entry.get("input_tokens", 0),
+                              output_tokens=entry.get("output_tokens", 0), cost_usd=0.0, latency_ms=elapsed(),
+                              model=entry.get("model"), cached=True)
+
+        # Cost guard: checked right before every uncached call.
+        if self.stopped or self.spent >= self.max_cost:
+            self.stopped = True
+            return Result(case.id, "skipped", model=getattr(self.suite.target, "model", None),
+                          error=f"skipped: run spend ${self.spent:.4f} reached --max-cost ${self.max_cost:.2f}")
+
+        call = await self._call(case, prompt)
+        self.spent += self._charge(call)
+        result = Result(case.id, "ok" if call.ok else "error", output=call.output, input_tokens=call.input_tokens,
+                        output_tokens=call.output_tokens, cost_usd=call.cost_usd, latency_ms=elapsed(),
+                        model=call.model, error=call.error)
+        if call.ok:  # failures, timeouts and truncated answers are never cached
+            self.cache.put(key, {
+                "test_id": case.id, "output": call.output, "input_tokens": call.input_tokens,
+                "output_tokens": call.output_tokens, "cost_usd": call.cost_usd, "model": call.model,
+                "latency_ms": result.latency_ms, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            })
+        return result
+
+
+async def run_suite_async(suite: Suite, *, cache: Cache, use_cache: bool = True, max_cost: float = DEFAULT_MAX_COST,
+                          timeout: float = DEFAULT_TIMEOUT_S, concurrency: int = DEFAULT_CONCURRENCY,
+                          only: list[str] | None = None, prompt_caller: PromptCaller | None = None,
+                          on_result: Callable[[Result], None] | None = None) -> RunReport:
+    cases = select_tests(suite, only)
+    runner = _Runner(suite, cache, use_cache=use_cache, max_cost=max_cost, timeout=timeout,
+                     concurrency=concurrency, prompt_caller=prompt_caller, on_result=on_result)
+    start = time.perf_counter()
+    results = await asyncio.gather(*(runner.run_one(c) for c in cases))
+    return RunReport(suite.name, list(results), time.perf_counter() - start, max_cost, runner.stopped)
+
+
+def run_suite(suite: Suite, **kwargs: Any) -> RunReport:
+    return asyncio.run(run_suite_async(suite, **kwargs))

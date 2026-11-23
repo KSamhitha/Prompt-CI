@@ -1,0 +1,66 @@
+"""prompt-ci command line."""
+
+import logging
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from dotenv import find_dotenv, load_dotenv
+from rich.console import Console
+from rich.markup import escape
+
+from prompt_ci.cache import DEFAULT_CACHE_DIR, Cache
+from prompt_ci.output import print_plan, print_summary, write_results
+from prompt_ci.runner import DEFAULT_CONCURRENCY, DEFAULT_MAX_COST, DEFAULT_TIMEOUT_S, UnknownTestError, plan, run_suite
+from prompt_ci.suite import SuiteError, load_suite
+
+app = typer.Typer(add_completion=False, no_args_is_help=True, help="Unit tests for LLM prompts and LLM-powered functions.")
+
+# Exit codes: 0 every test ran OK, 1 some test errored or was skipped, 2 bad suite or arguments.
+EXIT_OK, EXIT_FAILED, EXIT_INVALID = 0, 1, 2
+
+
+@app.callback()
+def main() -> None:
+    """prompt-ci: run test suites against prompts and LLM-powered functions."""
+
+
+@app.command()
+def run(
+    suite_path: Annotated[Path, typer.Argument(metavar="SUITE.yaml", help="Suite file to run.")],
+    no_cache: Annotated[bool, typer.Option("--no-cache", help="Don't read the cache (results are still written to it).")] = False,
+    out: Annotated[Path, typer.Option("--out", help="Folder for results JSONL files.")] = Path("results"),
+    max_cost: Annotated[float, typer.Option("--max-cost", min=0, help="Stop starting new calls once the run has spent this much (USD).")] = DEFAULT_MAX_COST,
+    only: Annotated[list[str] | None, typer.Option("--only", help="Run only this test id (repeatable).")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would run and the cache hits/misses; call nothing.")] = False,
+    timeout: Annotated[float, typer.Option("--timeout", min=1, help="Per-call timeout in seconds.")] = DEFAULT_TIMEOUT_S,
+    concurrency: Annotated[int, typer.Option("--concurrency", min=1, help="Calls in flight at once.")] = DEFAULT_CONCURRENCY,
+    cache_dir: Annotated[Path, typer.Option("--cache-dir", help="Cache folder.")] = DEFAULT_CACHE_DIR,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Log every call.")] = False,
+) -> None:
+    """Run a suite."""
+    console = Console()
+    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(name)s %(message)s")
+    load_dotenv(find_dotenv(usecwd=True), override=False)  # ANTHROPIC_API_KEY from .env if not already set
+
+    try:
+        suite = load_suite(suite_path)
+    except SuiteError as e:
+        console.print(f"[bold red]Invalid suite:[/bold red] {escape(str(e))}", highlight=False)
+        raise typer.Exit(EXIT_INVALID)
+
+    cache = Cache(cache_dir)
+    try:
+        if dry_run:
+            print_plan(suite.name, plan(suite, cache, use_cache=not no_cache, only=only), console)
+            raise typer.Exit(EXIT_OK)
+        report = run_suite(suite, cache=cache, use_cache=not no_cache, max_cost=max_cost, timeout=timeout,
+                           concurrency=concurrency, only=only)
+    except UnknownTestError as e:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(e))}", highlight=False)
+        raise typer.Exit(EXIT_INVALID)
+
+    path = write_results(report, out)
+    print_summary(report, console)
+    console.print(f"[dim]Results: {escape(str(path))} (and {escape(str(out / 'latest.jsonl'))})[/dim]")
+    raise typer.Exit(EXIT_FAILED if report.count("error") or report.count("skipped") else EXIT_OK)
