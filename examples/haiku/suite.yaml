@@ -1,0 +1,29 @@
+# A prompt target: fills haiku.md with each test's vars and sends it to Claude.
+name: haiku
+target:
+  type: prompt
+  prompt: haiku.md
+  model: claude-haiku-5-5
+  max_tokens: 200
+  # Claude Haiku 5.5 thinks by default; thinking would eat into a small max_tokens.
+  thinking: disabled
+
+# The template is part of the rendered prompt already; listing it here is harmless and explicit.
+cache_files:
+  - haiku.md
+
+defaults:
+  checks:
+    - type: line_count   # not run until Day 7
+      equals: 3
+
+tests:
+  - id: autumn
+    description: A seasonal topic
+    vars: { topic: autumn leaves }
+  - id: compiler
+    description: A programming topic
+    vars: { topic: a compiler error at 2am }
+  - id: coffee
+    description: An everyday object
+    vars: { topic: the first cup of coffee }

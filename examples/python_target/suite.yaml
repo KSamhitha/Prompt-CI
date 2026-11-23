@@ -1,0 +1,25 @@
+# A python target: calls fake_pipeline.shout(input, vars) imported from this folder. No API key needed.
+name: python-target
+target:
+  type: python
+  function: "fake_pipeline:shout"
+
+# Python code isn't part of the cache key unless you list it: edit fake_pipeline.py and the cache misses.
+cache_files:
+  - fake_pipeline.py
+
+defaults:
+  vars:
+    suffix: "!"
+
+tests:
+  - id: hello
+    description: Uppercases a short string
+    input: hello world
+  - id: no-suffix
+    description: A test-level var overrides the default
+    input: quiet please
+    vars: { suffix: "" }
+  - id: from-file
+    description: Input read from a file
+    input_file: input.txt
