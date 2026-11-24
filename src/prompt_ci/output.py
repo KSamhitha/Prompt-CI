@@ -58,8 +58,8 @@ def print_summary(report: RunReport, console: Console) -> None:
         + (f"[yellow]{skipped} skipped[/], " if skipped else "")
         + f"total cost ${report.total_cost:.6f}, wall time {report.wall_time_s:.2f}s"
     )
-    if any(r.checks for r in report.results):
-        console.print("[dim]Checks: not run yet (check registry is a stub until Day 7).[/dim]")
+    if report.checks_run:
+        console.print(f"[bold]Checks:[/bold] {report.count_checks('pass')}/{report.checks_run} passed")
     if report.stopped_by_cost:
         console.print(
             f"[bold yellow]Cost guard:[/bold yellow] run spend reached --max-cost ${report.max_cost:.2f}; "

@@ -35,7 +35,7 @@ def test_haiku_dry_run_makes_no_calls(tmp_path):
     assert not (tmp_path / "results").exists()
 
 
-def test_haiku_checks_show_not_run(tmp_path, monkeypatch):
+def test_haiku_checks_run(tmp_path, monkeypatch):
     from conftest import FakeCaller
     from prompt_ci import runner as runner_mod
 
@@ -43,8 +43,10 @@ def test_haiku_checks_show_not_run(tmp_path, monkeypatch):
     res = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
     assert res.exit_code == 0, res.output
     row = json.loads((tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert row["checks"] == [{"type": "line_count", "params": {"equals": 3}, "status": "not run"}]
-    assert "Checks: not run" in res.output
+    # FakeCaller echoes the 2-line prompt, so the 3-line check fails (check-aware exit codes come next).
+    assert row["checks"] == [{"type": "line_count", "params": {"equals": 3}, "status": "fail", "passed": False,
+                              "detail": "2 lines (expected 3)"}]
+    assert "Checks: 0/3 passed" in res.output
 
 
 def test_invalid_suite_exits_2_with_a_clear_message(tmp_path):

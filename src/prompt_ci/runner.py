@@ -5,10 +5,11 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from prompt_ci.cache import Cache, cache_key
-from prompt_ci.checks import run_checks
+from prompt_ci.checks import FAIL, NOT_RUN, PASS, checks_not_run, make_context, run_checks
 from prompt_ci.pricing import budget_cost
 from prompt_ci.suite import Case, PromptTarget, Suite
 from prompt_ci.targets import CallResult, PromptCaller, TargetError, call_python, load_function, make_anthropic_caller
@@ -38,6 +39,18 @@ class Result:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def count_checks(self, status: str) -> int:
+        return sum(c["status"] == status for c in self.checks)
+
+    @property
+    def passed(self) -> bool:
+        """A test passes when its call succeeded and every check passed."""
+        return self.status == "ok" and all(c["status"] == PASS for c in self.checks)
+
+
+def new_run_id() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+
 
 @dataclass
 class RunReport:
@@ -46,6 +59,7 @@ class RunReport:
     wall_time_s: float
     max_cost: float
     stopped_by_cost: bool
+    run_id: str = field(default_factory=new_run_id)
 
     @property
     def total_cost(self) -> float:
@@ -57,6 +71,38 @@ class RunReport:
     @property
     def cached(self) -> int:
         return sum(r.cached for r in self.results)
+
+    def count_checks(self, status: str) -> int:
+        return sum(r.count_checks(status) for r in self.results)
+
+    @property
+    def checks_run(self) -> int:
+        return self.count_checks(PASS) + self.count_checks(FAIL)
+
+    @property
+    def pass_rate(self) -> float | None:
+        """Checks passed / checks run. None when no check ran."""
+        return self.count_checks(PASS) / self.checks_run if self.checks_run else None
+
+    def by_check_type(self) -> dict[str, dict[str, Any]]:
+        """Per check type: how many ran, passed, failed, weren't run, and the pass rate."""
+        out: dict[str, dict[str, Any]] = {}
+        for r in self.results:
+            for c in r.checks:
+                row = out.setdefault(c["type"], {"run": 0, "passed": 0, "failed": 0, "not_run": 0})
+                if c["status"] == NOT_RUN:
+                    row["not_run"] += 1
+                else:
+                    row["run"] += 1
+                    row["passed" if c["status"] == PASS else "failed"] += 1
+        for row in out.values():
+            row["pass_rate"] = row["passed"] / row["run"] if row["run"] else None
+        return dict(sorted(out.items()))
+
+    @property
+    def all_passed(self) -> bool:
+        """Exit code 0: every test ran OK and every check passed."""
+        return all(r.passed for r in self.results)
 
 
 class UnknownTestError(ValueError):
@@ -166,13 +212,27 @@ class _Runner:
     async def run_one(self, case: Case) -> Result:
         async with self.sem:
             result = await self._run_one(case)
-        result.checks = run_checks(self.suite.checks_for(case), result.output)
+        result.checks = self._check(case, result)
         logger.info("test=%s status=%s model=%s in=%d out=%d cost=%s latency_ms=%d cached=%s error=%s",
                     result.test_id, result.status, result.model, result.input_tokens, result.output_tokens,
                     result.cost_usd, result.latency_ms, result.cached, result.error)
         if self.on_result:
             self.on_result(result)
         return result
+
+    def _check(self, case: Case, result: Result) -> list[dict[str, Any]]:
+        """Checks run on every result, cached or not; they are not part of the cache key, so
+        editing a check never costs a model call."""
+        specs = self.suite.checks_for(case)
+        if result.status != "ok":
+            return checks_not_run(specs, f"test {'was skipped' if result.status == 'skipped' else 'errored'}")
+        try:
+            input_text = self.suite.input_for(case)
+        except OSError as e:
+            input_text = ""
+            logger.warning("test=%s could not read input for check context: %s", case.id, e)
+        context = make_context(case.id, input_text, self.suite.vars_for(case), self.suite.base_dir)
+        return run_checks(specs, result.output, case, context)
 
     async def _run_one(self, case: Case) -> Result:
         start = time.perf_counter()

@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
+from prompt_ci.checks import Check, CheckConfigError, CheckEnv, build_check
 from prompt_ci.template import TemplateError, render
 
 
@@ -19,14 +20,23 @@ class _Strict(BaseModel):
 
 
 class CheckSpec(BaseModel):
-    """One check: a `type` plus any parameters that check takes (checks arrive on Day 7)."""
+    """One check as written in YAML: a `type` plus that check's parameters. parse_suite validates
+    the parameters against the check registry and builds the check (see prompt_ci.checks)."""
 
     model_config = ConfigDict(extra="allow")
     type: str = Field(min_length=1)
 
+    _check: Check | None = PrivateAttr(default=None)
+
     @property
     def params(self) -> dict[str, Any]:
         return dict(self.model_extra or {})
+
+    @property
+    def check(self) -> Check:
+        if self._check is None:
+            raise RuntimeError(f"check {self.type!r} was not built; load suites with load_suite/parse_suite")
+        return self._check
 
 
 class PromptTarget(_Strict):
@@ -179,6 +189,16 @@ def _format_validation_error(err: ValidationError, raw: Any) -> list[str]:
     return lines
 
 
+def _build_checks(specs: list[CheckSpec], where: str, env: CheckEnv, problems: list[str]) -> None:
+    for j, spec in enumerate(specs):
+        try:
+            spec._check = build_check(spec.type, spec.params, env)
+        except CheckConfigError as e:
+            for loc, msg in e.problems:
+                label = f"{where}.checks[{j}] ({spec.type})" + (f".{loc}" if loc else "")
+                problems.append(f"{label}: {msg}")
+
+
 def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
     """Validate already-loaded YAML data. Raises SuiteError with every problem found."""
     where = str(path) if path else "suite"
@@ -192,6 +212,11 @@ def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
     suite._path = path
 
     problems: list[str] = []
+    env = CheckEnv(base_dir, [suite.resolve(p) for p in getattr(suite.target, "python_path", [])])
+    _build_checks(suite.defaults.checks, "defaults", env, problems)
+    for i, case in enumerate(suite.tests):
+        _build_checks(case.checks, f"tests[{i}] (id={case.id!r})", env, problems)
+
     template: str | None = None
     if isinstance(suite.target, PromptTarget):
         p = suite.resolve(suite.target.prompt)
