@@ -11,15 +11,30 @@ cache_files:
 defaults:
   vars:
     suffix: "!"
+  checks:
+    # A custom check from checks.py in this folder: the output must end with the test's suffix var.
+    - type: python
+      function: "checks:ends_with_suffix"
+    - type: regex_absent      # shouting means no lowercase letters
+      pattern: "[a-z]"
 
 tests:
   - id: hello
     description: Uppercases a short string
     input: hello world
+    checks:
+      - type: equals
+        value: "HELLO WORLD!"
   - id: no-suffix
     description: A test-level var overrides the default
     input: quiet please
     vars: { suffix: "" }
+    checks:
+      - type: equals
+        value: "QUIET PLEASE"
   - id: from-file
     description: Input read from a file
     input_file: input.txt
+    checks:
+      - type: contains        # case-insensitive by default
+        value: prompt-ci reads

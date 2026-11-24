@@ -12,10 +12,13 @@ target:
 cache_files:
   - haiku.md
 
+# Checks are not part of the cache key: editing them re-checks the cached answers for free.
 defaults:
   checks:
-    - type: line_count   # not run until Day 7
+    - type: line_count   # non-blank lines
       equals: 3
+    - type: max_words
+      n: 25
 
 tests:
   - id: autumn

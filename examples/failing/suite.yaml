@@ -1,0 +1,34 @@
+# A suite with one check that is meant to fail, to show a red FAIL and exit code 1.
+# No API key needed. Run it with:  prompt-ci run examples/failing/suite.yaml; $LASTEXITCODE
+name: failing
+target:
+  type: python
+  function: "word_stats:analyse"
+
+cache_files:
+  - word_stats.py
+
+defaults:
+  checks:
+    - type: number_range    # `field` selects a value from a dict output
+      field: words
+      min: 1
+
+tests:
+  - id: short
+    description: Passes every check
+    input: ship it
+    checks:
+      - type: equals
+        field: words
+        value: 2
+      - type: equals
+        field: tags.0       # dot paths reach into lists too
+        value: ship
+  - id: too-long
+    description: "Meant to fail: the text has more than 5 words"
+    input: this sentence is much longer than the limit allows
+    checks:
+      - type: max_words
+        field: text
+        n: 5

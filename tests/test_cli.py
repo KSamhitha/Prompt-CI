@@ -20,7 +20,8 @@ def test_python_example_runs_without_an_api_key(tmp_path):
     lines = (tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()
     rows = [json.loads(line) for line in lines]
     assert [r["output"] for r in rows][:2] == ["HELLO WORLD!", "QUIET PLEASE"]
-    assert all(r["checks"] == [] for r in rows)
+    assert [len(r["checks"]) for r in rows] == [3, 3, 3]
+    assert all(c["status"] == "pass" for r in rows for c in r["checks"])
     assert len(list((tmp_path / "results").glob("*.jsonl"))) == 2  # <timestamp>.jsonl + latest.jsonl
 
     again = invoke(tmp_path, str(EXAMPLES / "python_target" / "suite.yaml"))
@@ -58,14 +59,22 @@ def test_haiku_checks_pass_then_rerun_from_cache_at_zero_cost(tmp_path, monkeypa
     row = json.loads((tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert row["checks"] == [
         {"type": "line_count", "params": {"equals": 3}, "status": "pass", "passed": True, "detail": "3 lines (expected 3)"},
+        {"type": "max_words", "params": {"n": 25}, "status": "pass", "passed": True, "detail": "6 words (max 25)"},
     ]
-    assert "Checks: 3/3 (100%) passed" in res.output and caller.calls == 3
+    assert "Checks: 6/6 (100%) passed" in res.output and caller.calls == 3
 
     again = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
     assert again.exit_code == 0, again.output
     assert caller.calls == 3  # all cached
     assert "3 cached" in again.output and "total cost $0.000000" in again.output
-    assert again.output.count("PASS") == 3
+    assert again.output.count("PASS") == 6
+
+
+def test_failing_example_exits_1_and_shows_the_failure(tmp_path):
+    res = invoke(tmp_path, str(EXAMPLES / "failing" / "suite.yaml"))
+    assert res.exit_code == 1, res.output
+    assert "FAIL" in res.output and "9 words (max 5)" in res.output
+    assert "Checks: 4/5 (80%) passed" in res.output
 
 
 CHECKED_SUITE = """\
