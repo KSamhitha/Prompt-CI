@@ -35,18 +35,93 @@ def test_haiku_dry_run_makes_no_calls(tmp_path):
     assert not (tmp_path / "results").exists()
 
 
-def test_haiku_checks_run(tmp_path, monkeypatch):
-    from conftest import FakeCaller
+class HaikuCaller:
+    """Answers every prompt with a fixed three-line haiku."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def __call__(self, target, prompt, timeout):
+        from prompt_ci.targets import CallResult
+
+        self.calls += 1
+        return CallResult("Old pond\nfrog jumps in\nsplash", 10, 5, 0.0001, "claude-haiku-5-5")
+
+
+def test_haiku_checks_pass_then_rerun_from_cache_at_zero_cost(tmp_path, monkeypatch):
     from prompt_ci import runner as runner_mod
 
-    monkeypatch.setattr(runner_mod, "make_anthropic_caller", lambda: FakeCaller(cost=0.0001))
+    caller = HaikuCaller()
+    monkeypatch.setattr(runner_mod, "make_anthropic_caller", lambda: caller)
     res = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
     assert res.exit_code == 0, res.output
     row = json.loads((tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    # FakeCaller echoes the 2-line prompt, so the 3-line check fails (check-aware exit codes come next).
-    assert row["checks"] == [{"type": "line_count", "params": {"equals": 3}, "status": "fail", "passed": False,
-                              "detail": "2 lines (expected 3)"}]
-    assert "Checks: 0/3 passed" in res.output
+    assert row["checks"] == [
+        {"type": "line_count", "params": {"equals": 3}, "status": "pass", "passed": True, "detail": "3 lines (expected 3)"},
+    ]
+    assert "Checks: 3/3 (100%) passed" in res.output and caller.calls == 3
+
+    again = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
+    assert again.exit_code == 0, again.output
+    assert caller.calls == 3  # all cached
+    assert "3 cached" in again.output and "total cost $0.000000" in again.output
+    assert again.output.count("PASS") == 3
+
+
+CHECKED_SUITE = """\
+name: checked
+target: {type: python, function: "echo_mod_cli:fn"}
+defaults:
+  checks: [{type: min_words, n: 1}]
+tests:
+  - id: short
+    input: ship it
+    checks: [{type: equals, field: words, value: 2}, {type: contains, field: text, value: SHIP}]
+  - id: long
+    input: this sentence is far too long
+    checks: [{type: max_words, field: text, n: 3}]
+"""
+
+
+def checked_suite(tmp_path, suite_text=CHECKED_SUITE):
+    d = tmp_path / "s"
+    d.mkdir(exist_ok=True)
+    (d / "echo_mod_cli.py").write_text(
+        "def fn(i, v):\n    return {'output': {'text': i, 'words': len(i.split())}}\n", encoding="utf-8")
+    (d / "suite.yaml").write_text(suite_text, encoding="utf-8")
+    return str(d / "suite.yaml")
+
+
+def test_a_failed_check_exits_1_and_all_passing_exits_0(tmp_path):
+    res = invoke(tmp_path, checked_suite(tmp_path))
+    assert res.exit_code == 1, res.output
+    assert "FAIL" in res.output and "6 words (max 3)" in res.output
+    assert "Checks: 4/5 (80%) passed" in res.output and "Tests: 1/2 passed" in res.output
+
+    passing = CHECKED_SUITE.replace("n: 3}]", "n: 10}]")
+    res = invoke(tmp_path, checked_suite(tmp_path, passing))
+    assert res.exit_code == 0, res.output
+    assert "Checks: 5/5 (100%) passed" in res.output
+
+
+def test_summary_json(tmp_path):
+    invoke(tmp_path, checked_suite(tmp_path))
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    rows = [json.loads(line) for line in (tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert summary["run_id"] == rows[0]["run_id"]
+    assert rows[1]["checks"][1] == {"type": "max_words", "params": {"field": "text", "n": 3}, "status": "fail",
+                                    "passed": False, "detail": "6 words (max 3)"}
+    assert summary["suite"] == "checked"
+    assert summary["passed"] is False
+    assert summary["pass_rate"] == 0.8
+    assert summary["checks"] == {"run": 5, "passed": 4, "failed": 1, "not_run": 0}
+    assert summary["by_check_type"]["max_words"] == {"run": 1, "passed": 0, "failed": 1, "not_run": 0, "pass_rate": 0.0}
+    assert summary["by_check_type"]["min_words"]["pass_rate"] == 1.0
+    assert summary["tests"]["short"]["passed"] is True
+    assert summary["tests"]["long"] == {"passed": False, "status": "ok", "cached": False, "checks_passed": 1,
+                                        "checks_failed": 1, "checks_not_run": 0, "error": None}
+    assert (summary["tests_passed"], summary["tests_failed"]) == (1, 1)
+    assert summary["cost_usd"] == 0.0
 
 
 def test_invalid_suite_exits_2_with_a_clear_message(tmp_path):
@@ -64,4 +139,6 @@ def test_errors_exit_1(tmp_path):
     (d / "suite.yaml").write_text("name: x\ntarget: {type: python, function: 'boom_mod_cli:fn'}\ntests: [{id: a}]\n",
                                   encoding="utf-8")
     res = invoke(tmp_path, str(d / "suite.yaml"))
-    assert res.exit_code == 1 and "RuntimeError: nope" in res.output
+    assert res.exit_code == 1 and "RuntimeError: nope" in res.output and "ERROR" in res.output
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["tests"]["a"]["status"] == "error" and summary["pass_rate"] is None

@@ -10,13 +10,14 @@ from rich.console import Console
 from rich.markup import escape
 
 from prompt_ci.cache import DEFAULT_CACHE_DIR, Cache
-from prompt_ci.output import print_plan, print_summary, write_results
+from prompt_ci.output import print_plan, print_summary, write_results, write_summary
 from prompt_ci.runner import DEFAULT_CONCURRENCY, DEFAULT_MAX_COST, DEFAULT_TIMEOUT_S, UnknownTestError, plan, run_suite
 from prompt_ci.suite import SuiteError, load_suite
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Unit tests for LLM prompts and LLM-powered functions.")
 
-# Exit codes: 0 every test ran OK, 1 some test errored or was skipped, 2 bad suite or arguments.
+# Exit codes: 0 every check passed and no test errored or was skipped; 1 a check failed or a test
+# errored or was skipped; 2 invalid suite or arguments.
 EXIT_OK, EXIT_FAILED, EXIT_INVALID = 0, 1, 2
 
 
@@ -61,6 +62,8 @@ def run(
         raise typer.Exit(EXIT_INVALID)
 
     path = write_results(report, out)
+    summary = write_summary(report, out)
     print_summary(report, console)
-    console.print(f"[dim]Results: {escape(str(path))} (and {escape(str(out / 'latest.jsonl'))})[/dim]")
-    raise typer.Exit(EXIT_FAILED if report.count("error") or report.count("skipped") else EXIT_OK)
+    console.print(f"[dim]Results: {escape(str(path))} (and {escape(str(out / 'latest.jsonl'))}); "
+                  f"summary: {escape(str(summary))}[/dim]")
+    raise typer.Exit(EXIT_OK if report.all_passed else EXIT_FAILED)
