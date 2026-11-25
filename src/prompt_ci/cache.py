@@ -41,6 +41,30 @@ def cache_key(suite: Suite, case: Case, rendered_prompt: str | None = None) -> s
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+JUDGE_SUBDIR = "judge"  # judge verdicts live in their own folder, apart from target results
+
+
+def judge_cache_key(request: Any) -> str:
+    """sha256 of everything a judge sees: its model and settings, the rendered question, the judged
+    content, the evidence and the input (None unless include_input). `request` is a JudgeRequest.
+    Nothing about the target is in it, so changing a question never re-runs the target."""
+    s = request.settings
+    parts = {
+        "v": KEY_VERSION,
+        "kind": "judge",
+        "model": s.model,
+        "max_tokens": s.max_tokens,
+        "thinking": s.thinking,
+        "effort": s.effort,
+        "question": request.question,
+        "content": request.content,
+        "evidence": request.context.evidence,
+        "input": request.context.input,
+    }
+    blob = json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 class Cache:
     def __init__(self, directory: Path = DEFAULT_CACHE_DIR):
         self.directory = Path(directory)

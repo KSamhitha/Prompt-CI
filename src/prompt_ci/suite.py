@@ -6,7 +6,8 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
-from prompt_ci.checks import Check, CheckConfigError, CheckEnv, build_check
+from prompt_ci.checks import Check, CheckConfigError, CheckEnv, LlmJudge, build_check
+from prompt_ci.judge import JudgeSettings
 from prompt_ci.template import TemplateError, render
 
 
@@ -67,6 +68,18 @@ class PythonTarget(_Strict):
 Target = Annotated[PromptTarget | PythonTarget, Field(discriminator="type")]
 
 
+class JudgeConfig(_Strict):
+    """Suite-level settings for llm_judge checks. A check's own `model` overrides `model` only."""
+
+    model: str = Field(min_length=1)
+    max_tokens: int = Field(default=1024, gt=0)
+    thinking: Literal["adaptive", "disabled"] | None = None
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+
+    def settings(self) -> JudgeSettings:
+        return JudgeSettings(self.model, self.max_tokens, self.thinking, self.effort)
+
+
 class Defaults(_Strict):
     vars: dict[str, Any] = Field(default_factory=dict)
     checks: list[CheckSpec] = Field(default_factory=list)
@@ -100,6 +113,7 @@ class Suite(_Strict):
     name: str = Field(min_length=1)
     target: Target
     cache_files: list[str] = Field(default_factory=list)
+    judge: JudgeConfig | None = None
     defaults: Defaults = Field(default_factory=Defaults)
     tests: list[Case] = Field(min_length=1)
 
@@ -212,10 +226,22 @@ def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
     suite._path = path
 
     problems: list[str] = []
-    env = CheckEnv(base_dir, [suite.resolve(p) for p in getattr(suite.target, "python_path", [])])
+    env = CheckEnv(base_dir, [suite.resolve(p) for p in getattr(suite.target, "python_path", [])],
+                   suite.judge.settings() if suite.judge else None)
     _build_checks(suite.defaults.checks, "defaults", env, problems)
     for i, case in enumerate(suite.tests):
         _build_checks(case.checks, f"tests[{i}] (id={case.id!r})", env, problems)
+    for i, case in enumerate(suite.tests):
+        # A judge question's {{placeholders}} must be filled by the test's vars (or be {{input}}).
+        available = {"input", *suite.vars_for(case)}
+        for where, specs in (("defaults", suite.defaults.checks), (f"tests[{i}] (id={case.id!r})", case.checks)):
+            for j, spec in enumerate(specs):
+                if isinstance(spec._check, LlmJudge):
+                    missing = [n for n in spec._check.question_placeholders() if n not in available]
+                    if missing:
+                        names = ", ".join(f"{{{{{n}}}}}" for n in missing)
+                        problems.append(f"{where}.checks[{j}] (llm_judge).question: no value for {names} "
+                                        f"in test {case.id!r}; add them to its vars or defaults.vars")
 
     template: str | None = None
     if isinstance(suite.target, PromptTarget):

@@ -9,6 +9,7 @@ If the output is a JSON string and `field` is set, it is parsed first.
 """
 
 import copy
+import dataclasses
 import importlib
 import inspect
 import json
@@ -17,12 +18,16 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-PASS, FAIL, NOT_RUN = "pass", "fail", "not run"
+from prompt_ci.judge import JudgeContext, JudgeSettings, Verdict
+from prompt_ci.template import TemplateError, placeholders, render
+
+# "error": the check itself could not reach a verdict (e.g. the judge failed). Counts as failed.
+PASS, FAIL, NOT_RUN, ERROR = "pass", "fail", "not run", "error"
 
 
 @dataclass
@@ -33,10 +38,11 @@ class CheckResult:
 
 @dataclass
 class CheckEnv:
-    """Where a check's relative paths and imports resolve from."""
+    """Where a check's relative paths and imports resolve from, and the suite's judge settings."""
 
     base_dir: Path
     import_roots: list[Path] = field(default_factory=list)
+    judge: JudgeSettings | None = None
 
 
 class CheckConfigError(ValueError):
@@ -521,6 +527,89 @@ class PythonCheck(Check):
         return CheckResult(False, f"{self.params.function} returned {preview(ret, 60)}; expected {RETURN_SHAPES}")
 
 
+# --- LLM judge -------------------------------------------------------------------------------------
+
+
+class _JudgeParams(CheckParams):
+    question: str = Field(min_length=1, description="A yes/no question; may use {{var}} and {{input}}.")
+    expect: Literal["yes", "no"]
+    context_fields: list[str] = Field(default_factory=list, description="Dot paths shown to the judge as evidence.")
+    include_input: bool = False
+    model: str | None = Field(default=None, min_length=1, description="Overrides judge.model for this check.")
+
+    @field_validator("expect", mode="before")
+    @classmethod
+    def _yaml_yes_no(cls, v: Any) -> Any:
+        # YAML 1.1 (PyYAML) reads a bare `expect: yes` as True; accept it as the word it was.
+        if isinstance(v, bool):
+            return "yes" if v else "no"
+        return v.strip().lower() if isinstance(v, str) else v
+
+
+@dataclass
+class JudgeRequest:
+    """Everything one judge call needs. The runner makes the call (cache, cost guard, concurrency)."""
+
+    settings: JudgeSettings
+    question: str
+    content: str
+    context: JudgeContext
+
+
+@register
+class LlmJudge(Check):
+    """Asks a judge model a yes/no question about the output; passes when the answer equals `expect`.
+
+    The runner drives it: prepare() builds the request (or fails early, e.g. on a missing field),
+    the runner gets a Verdict (from the judge cache or a call), and decide() turns it into a result."""
+
+    type = "llm_judge"
+    Params = _JudgeParams
+
+    def setup(self):
+        base = self.env.judge
+        if self.params.model is None and base is None:
+            raise ValueError("model: no judge model; set model on this check or add a suite-level "
+                             "judge section, e.g. judge: {model: claude-haiku-5-5}")
+        if base is None:
+            self.settings = JudgeSettings(self.params.model)
+        elif self.params.model is not None:
+            self.settings = dataclasses.replace(base, model=self.params.model)
+        else:
+            self.settings = base
+
+    def question_placeholders(self) -> list[str]:
+        return placeholders(self.params.question)
+
+    def prepare(self, output: Any, context: dict[str, Any]) -> JudgeRequest | CheckResult:
+        p = self.params
+        try:
+            value = select_field(output, p.field)
+        except FieldError as e:
+            return CheckResult(False, str(e))
+        evidence: dict[str, Any] = {}
+        for path in p.context_fields:
+            try:
+                evidence[path] = select_field(output, path)
+            except FieldError as e:
+                return CheckResult(False, f"context_fields: {e}")
+        try:
+            question = render(p.question, {"input": context["input"], **context["vars"]})
+        except TemplateError as e:
+            return CheckResult(False, f"question: {e}")
+        judge_context = JudgeContext(evidence, context["input"] if p.include_input else None)
+        return JudgeRequest(self.settings, question, text_of(value), judge_context)
+
+    def decide(self, verdict: Verdict) -> CheckResult:
+        """For a verdict with an answer; judge errors are handled by the runner."""
+        expect = self.params.expect
+        reason = f": {verdict.reason}" if verdict.reason else ""
+        return CheckResult(verdict.answer == expect, f"{verdict.answer} (expected {expect}){reason}")
+
+    def check(self, value, test, context):
+        return CheckResult(False, "llm_judge checks need the runner (it makes the judge call)")
+
+
 # --- running ---------------------------------------------------------------------------------------
 
 
@@ -528,19 +617,21 @@ def make_context(test_id: str, input_text: str, vars_: dict[str, Any], suite_dir
     return {"test_id": test_id, "input": input_text, "vars": copy.deepcopy(vars_), "suite_dir": str(suite_dir)}
 
 
-def _record(spec: Any, status: str, detail: str) -> dict[str, Any]:
-    passed = {PASS: True, FAIL: False}.get(status)
-    return {"type": spec.type, "params": spec.params, "status": status, "passed": passed, "detail": detail}
+def make_record(spec: Any, status: str, detail: str, **extra: Any) -> dict[str, Any]:
+    passed = {PASS: True, FAIL: False, ERROR: False}.get(status)
+    return {"type": spec.type, "params": spec.params, "status": status, "passed": passed, "detail": detail, **extra}
+
+
+def run_check(spec: Any, output: Any, test: Any, context: dict[str, Any]) -> dict[str, Any]:
+    result = spec.check.run(output, test, context)
+    return make_record(spec, PASS if result.passed else FAIL, result.detail)
 
 
 def run_checks(specs: list[Any], output: Any, test: Any, context: dict[str, Any]) -> list[dict[str, Any]]:
-    """Run each built check (a suite CheckSpec) on the output. One JSON-ready dict per check."""
-    records = []
-    for spec in specs:
-        result = spec.check.run(output, test, context)
-        records.append(_record(spec, PASS if result.passed else FAIL, result.detail))
-    return records
+    """Run each built check (a suite CheckSpec) on the output. One JSON-ready dict per check.
+    (llm_judge checks need a judge call; the runner handles those.)"""
+    return [run_check(spec, output, test, context) for spec in specs]
 
 
 def checks_not_run(specs: list[Any], reason: str) -> list[dict[str, Any]]:
-    return [_record(spec, NOT_RUN, reason) for spec in specs]
+    return [make_record(spec, NOT_RUN, reason) for spec in specs]

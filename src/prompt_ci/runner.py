@@ -8,8 +8,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from prompt_ci.cache import Cache, cache_key
-from prompt_ci.checks import FAIL, NOT_RUN, PASS, checks_not_run, make_context, run_checks
+from prompt_ci.cache import JUDGE_SUBDIR, Cache, cache_key, judge_cache_key
+from prompt_ci.checks import (ERROR, FAIL, NOT_RUN, PASS, CheckResult, JudgeRequest, LlmJudge, checks_not_run,
+                              make_context, make_record, run_check)
+from prompt_ci.judge import Judge, JudgeSettings, Verdict, make_judge
 from prompt_ci.pricing import budget_cost
 from prompt_ci.suite import Case, PromptTarget, Suite
 from prompt_ci.targets import CallResult, PromptCaller, TargetError, call_python, load_function, make_anthropic_caller
@@ -77,7 +79,7 @@ class RunReport:
 
     @property
     def checks_run(self) -> int:
-        return self.count_checks(PASS) + self.count_checks(FAIL)
+        return self.count_checks(PASS) + self.count_checks(FAIL) + self.count_checks(ERROR)
 
     @property
     def pass_rate(self) -> float | None:
@@ -151,12 +153,34 @@ def plan(suite: Suite, cache: Cache, *, use_cache: bool = True, only: list[str] 
 # --- run -------------------------------------------------------------------------------------------
 
 
+JudgeFactory = Callable[[JudgeSettings], Judge]
+
+
+def judge_cache_for(cache: Cache) -> Cache:
+    return Cache(cache.directory / JUDGE_SUBDIR)
+
+
+def _verdict_from_cache(entry: dict[str, Any]) -> Verdict:
+    return Verdict(entry.get("answer"), entry.get("reason", ""), entry.get("model"), entry.get("input_tokens", 0),
+                   entry.get("output_tokens", 0), 0.0, 0)
+
+
+def verdict_record(question: str, v: Verdict, cached: bool) -> dict[str, Any]:
+    """What the JSONL stores for every judge check, so verdicts can be compared with hand labels."""
+    return {"question": question, "answer": v.answer, "reason": v.reason, "model": v.model,
+            "input_tokens": v.input_tokens, "output_tokens": v.output_tokens, "cost_usd": v.cost_usd,
+            "latency_ms": v.latency_ms, "cached": cached, "error": v.error}
+
+
 class _Runner:
     def __init__(self, suite: Suite, cache: Cache, *, use_cache: bool, max_cost: float, timeout: float,
                  concurrency: int, prompt_caller: PromptCaller | None,
-                 on_result: Callable[[Result], None] | None):
+                 on_result: Callable[[Result], None] | None, judge_factory: JudgeFactory | None = None):
         self.suite = suite
         self.cache = cache
+        self.judge_cache = judge_cache_for(cache)
+        self.judge_factory = judge_factory
+        self.judges: dict[JudgeSettings, Judge] = {}
         self.use_cache = use_cache
         self.max_cost = max_cost
         self.timeout = timeout
@@ -212,17 +236,17 @@ class _Runner:
     async def run_one(self, case: Case) -> Result:
         async with self.sem:
             result = await self._run_one(case)
-        result.checks = self._check(case, result)
         logger.info("test=%s status=%s model=%s in=%d out=%d cost=%s latency_ms=%d cached=%s error=%s",
                     result.test_id, result.status, result.model, result.input_tokens, result.output_tokens,
                     result.cost_usd, result.latency_ms, result.cached, result.error)
+        result.checks = await self._check(case, result)  # judge calls take the semaphore themselves
         if self.on_result:
             self.on_result(result)
         return result
 
-    def _check(self, case: Case, result: Result) -> list[dict[str, Any]]:
+    async def _check(self, case: Case, result: Result) -> list[dict[str, Any]]:
         """Checks run on every result, cached or not; they are not part of the cache key, so
-        editing a check never costs a model call."""
+        editing a check never costs a target call."""
         specs = self.suite.checks_for(case)
         if result.status != "ok":
             return checks_not_run(specs, f"test {'was skipped' if result.status == 'skipped' else 'errored'}")
@@ -232,7 +256,82 @@ class _Runner:
             input_text = ""
             logger.warning("test=%s could not read input for check context: %s", case.id, e)
         context = make_context(case.id, input_text, self.suite.vars_for(case), self.suite.base_dir)
-        return run_checks(specs, result.output, case, context)
+
+        async def one(spec):
+            if isinstance(spec.check, LlmJudge):
+                return await self._judge_check(case, spec, result.output, context)
+            return run_check(spec, result.output, case, context)
+
+        return list(await asyncio.gather(*(one(s) for s in specs)))
+
+    # --- judge checks ------------------------------------------------------------------------------
+
+    def _judge_for(self, settings: JudgeSettings) -> Judge:
+        if settings not in self.judges:
+            factory = self.judge_factory or make_judge
+            self.judges[settings] = factory(settings)
+        return self.judges[settings]
+
+    async def _ask(self, req: JudgeRequest) -> Verdict:
+        start = time.perf_counter()
+        try:
+            judge = self._judge_for(req.settings)
+            verdict = await asyncio.wait_for(judge.judge(req.question, req.content, req.context, timeout=self.timeout),
+                                             self.timeout)
+        except TimeoutError:
+            verdict = Verdict(None, model=req.settings.model, cost_usd=None,
+                              error=f"judge timed out after {self.timeout:g}s", timed_out=True)
+        except Exception as e:  # e.g. a broken judge: recorded, the run goes on
+            verdict = Verdict(None, model=req.settings.model, cost_usd=None, error=f"{type(e).__name__}: {e}")
+        if not verdict.latency_ms:
+            verdict.latency_ms = int((time.perf_counter() - start) * 1000)
+        if verdict.error is None and verdict.answer not in ("yes", "no"):
+            verdict.error = f"judge returned no valid verdict (answer {verdict.answer!r})"
+        return verdict
+
+    def _judge_charge(self, v: Verdict, settings: JudgeSettings) -> float:
+        if v.cost_usd is not None:
+            return v.cost_usd
+        if v.timed_out:  # may still be billed in full; count the worst case
+            return budget_cost(settings.model, 0, settings.max_tokens)
+        return budget_cost(v.model, v.input_tokens, v.output_tokens)
+
+    async def _judge_check(self, case: Case, spec: Any, output: Any, context: dict[str, Any]) -> dict[str, Any]:
+        check: LlmJudge = spec.check
+        req = check.prepare(output, context)
+        if isinstance(req, CheckResult):  # e.g. a missing field: fails without asking the judge
+            return make_record(spec, PASS if req.passed else FAIL, req.detail, verdict=None)
+        key = judge_cache_key(req)
+
+        entry = self.judge_cache.get(key) if self.use_cache else None
+        if entry is not None:
+            verdict, cached = _verdict_from_cache(entry), True
+        else:
+            async with self.sem:  # judge calls share the run's concurrency limit
+                # Cost guard: checked right before every uncached judge call, as for targets.
+                if self.stopped or self.spent >= self.max_cost:
+                    self.stopped = True
+                    return make_record(spec, NOT_RUN, f"not run: judge call not made; run spend ${self.spent:.4f} "
+                                       f"reached --max-cost ${self.max_cost:.2f}", verdict=None)
+                verdict = await self._ask(req)
+            cached = False
+            self.spent += self._judge_charge(verdict, req.settings)
+            logger.info("judge test=%s model=%s answer=%s in=%d out=%d cost=%s latency_ms=%d error=%s",
+                        case.id, verdict.model, verdict.answer, verdict.input_tokens, verdict.output_tokens,
+                        verdict.cost_usd, verdict.latency_ms, verdict.error)
+            if verdict.ok:  # judge errors are never cached
+                self.judge_cache.put(key, {
+                    "test_id": case.id, "question": req.question, "answer": verdict.answer, "reason": verdict.reason,
+                    "model": verdict.model, "input_tokens": verdict.input_tokens,
+                    "output_tokens": verdict.output_tokens, "cost_usd": verdict.cost_usd,
+                    "latency_ms": verdict.latency_ms, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                })
+
+        record = verdict_record(req.question, verdict, cached)
+        if not verdict.ok:
+            return make_record(spec, ERROR, f"judge error: {verdict.error}", verdict=record)
+        result = check.decide(verdict)
+        return make_record(spec, PASS if result.passed else FAIL, result.detail, verdict=record)
 
     async def _run_one(self, case: Case) -> Result:
         start = time.perf_counter()
@@ -275,10 +374,12 @@ class _Runner:
 async def run_suite_async(suite: Suite, *, cache: Cache, use_cache: bool = True, max_cost: float = DEFAULT_MAX_COST,
                           timeout: float = DEFAULT_TIMEOUT_S, concurrency: int = DEFAULT_CONCURRENCY,
                           only: list[str] | None = None, prompt_caller: PromptCaller | None = None,
-                          on_result: Callable[[Result], None] | None = None) -> RunReport:
+                          on_result: Callable[[Result], None] | None = None,
+                          judge_factory: JudgeFactory | None = None) -> RunReport:
     cases = select_tests(suite, only)
     runner = _Runner(suite, cache, use_cache=use_cache, max_cost=max_cost, timeout=timeout,
-                     concurrency=concurrency, prompt_caller=prompt_caller, on_result=on_result)
+                     concurrency=concurrency, prompt_caller=prompt_caller, on_result=on_result,
+                     judge_factory=judge_factory)
     start = time.perf_counter()
     results = await asyncio.gather(*(runner.run_one(c) for c in cases))
     return RunReport(suite.name, list(results), time.perf_counter() - start, max_cost, runner.stopped)

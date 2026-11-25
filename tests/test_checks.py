@@ -262,7 +262,7 @@ def test_custom_check_function_format_is_a_load_error(env):
 
 def test_every_listed_type_is_registered():
     assert {"json_valid", "json_schema", "contains", "not_contains", "regex_match", "regex_absent", "max_words",
-            "min_words", "line_count", "equals", "number_range", "python"} == set(REGISTRY)
+            "min_words", "line_count", "equals", "number_range", "python", "llm_judge"} == set(REGISTRY)
 
 
 def test_unknown_check_type_is_a_load_error_naming_the_test(make_suite):
