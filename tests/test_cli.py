@@ -285,6 +285,48 @@ def test_dry_run_reports_judge_hits_and_misses_separately(tmp_path, monkeypatch)
     assert judge.calls == 2 and "nothing was called" in res.output
 
 
+COST_FIELDS = ("cost_usd", "target_cost_usd", "judge_cost_usd")
+
+
+def test_summary_cost_fields_are_floats_when_the_run_costs_nothing(tmp_path):
+    invoke(tmp_path, checked_suite(tmp_path))  # no judge checks, a free python target
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    for name in COST_FIELDS:
+        assert type(summary[name]) is float and summary[name] == 0.0, name
+    rows = [json.loads(line) for line in (tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert all(type(r["cost_usd"]) is float for r in rows)
+
+
+def test_int_costs_from_custom_callers_and_judges_are_written_as_floats(tmp_path, monkeypatch):
+    from prompt_ci import runner as runner_mod
+    from prompt_ci.judge import Verdict
+    from prompt_ci.targets import CallResult
+
+    async def caller(target, prompt, timeout):
+        return CallResult("Old pond\nfrog jumps in\nsplash", 10, 5, 0, "claude-haiku-5-5")  # int cost
+
+    class IntJudge:
+        def __init__(self, settings):
+            self.settings = settings
+
+        async def judge(self, question, content, context, *, timeout):
+            return Verdict("yes", "ok", self.settings.model, 10, 2, 0)  # int cost
+
+    monkeypatch.setattr(runner_mod, "make_anthropic_caller", lambda: caller)
+    monkeypatch.setattr(runner_mod, "make_judge", IntJudge)
+    for _ in range(2):  # first run: real (fake) calls; second: everything from the cache
+        res = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
+        assert res.exit_code == 0, res.output
+        summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+        for name in COST_FIELDS:
+            assert type(summary[name]) is float and summary[name] == 0.0, name
+        rows = [json.loads(line) for line in (tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert all(type(r["cost_usd"]) is float for r in rows)
+        verdicts = [c["verdict"] for r in rows for c in r["checks"] if c.get("verdict")]
+        assert len(verdicts) == 3 and all(type(v["cost_usd"]) is float for v in verdicts)
+        assert "total cost $0.000000 (target $0.000000, judge $0.000000)" in res.output
+
+
 def test_invalid_suite_exits_2_with_a_clear_message(tmp_path):
     bad = tmp_path / "bad.yaml"
     bad.write_text("name: x\ntarget: {type: prompt, prompt: p.md, model: m}\ntests: [{id: a}]\n", encoding="utf-8")

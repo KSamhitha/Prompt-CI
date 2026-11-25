@@ -63,16 +63,18 @@ class RunReport:
     stopped_by_cost: bool
     run_id: str = field(default_factory=new_run_id)
 
+    # Costs are always floats (0.0, never 0): sum() of nothing is the int 0, so start from 0.0.
+
     @property
     def target_cost(self) -> float:
-        return sum(r.cost_usd or 0.0 for r in self.results)
+        return sum((r.cost_usd or 0.0 for r in self.results), 0.0)
 
     def verdicts(self) -> list[dict[str, Any]]:
         return [c["verdict"] for r in self.results for c in r.checks if c.get("verdict")]
 
     @property
     def judge_cost(self) -> float:
-        return sum(v["cost_usd"] or 0.0 for v in self.verdicts() if not v["cached"])
+        return sum((v["cost_usd"] or 0.0 for v in self.verdicts() if not v["cached"]), 0.0)
 
     @property
     def judge_calls(self) -> int:
@@ -210,6 +212,11 @@ def plan(suite: Suite, cache: Cache, *, use_cache: bool = True, only: list[str] 
 JudgeFactory = Callable[[JudgeSettings], Judge]
 
 
+def _usd(cost: float | None) -> float | None:
+    """A cost as a float (a custom caller or judge may report 0 as an int); None stays None."""
+    return None if cost is None else float(cost)
+
+
 def judge_cache_for(cache: Cache) -> Cache:
     return Cache(cache.directory / JUDGE_SUBDIR)
 
@@ -339,6 +346,7 @@ class _Runner:
             verdict = Verdict(None, model=req.settings.model, cost_usd=None, error=f"{type(e).__name__}: {e}")
         if not verdict.latency_ms:
             verdict.latency_ms = int((time.perf_counter() - start) * 1000)
+        verdict.cost_usd = _usd(verdict.cost_usd)
         if verdict.error is None and verdict.answer not in ("yes", "no"):
             verdict.error = f"judge returned no valid verdict (answer {verdict.answer!r})"
         return verdict
@@ -412,6 +420,7 @@ class _Runner:
                           error=f"skipped: run spend ${self.spent:.4f} reached --max-cost ${self.max_cost:.2f}")
 
         call = await self._call(case, prompt)
+        call.cost_usd = _usd(call.cost_usd)
         self.spent += self._charge(call)
         result = Result(case.id, "ok" if call.ok else "error", output=call.output, input_tokens=call.input_tokens,
                         output_tokens=call.output_tokens, cost_usd=call.cost_usd, latency_ms=elapsed(),
