@@ -22,3 +22,19 @@
 - examples/failing fails on purpose to show exit code 1.
 - 104 tests pass, at every commit.
 
+
+## Day 8 changes in Code Roaster 
+
+
+## Day 9, part A (Wed 25 Nov): LLM-as-judge check
+- New llm_judge check type: asks a model a narrow yes/no question about an output, with optional evidence (context_fields) and the test's input (include_input). Questions can use {{vars}} and {{input}}; an unfilled placeholder is a load error.
+- Judge interface is model-agnostic (judge(question, content, context) -> Verdict), so a second judge (Jev) can be added in Week 3 behind the same interface.
+- Structured output via a JSON schema (reason first, answer limited to yes/no) instead of a tool, which avoids the forced tool_choice problem. A refusal, a cut-off reply or a missing verdict is a judge error, never a yes or no.
+- The judge reads untrusted content (including prompt-injection test files), so its prompt treats everything as data, and closing tags inside the content are escaped so they can't break out of their block.
+- The runner makes judge calls, so they get the same cache, --max-cost guard and concurrency limit as target calls. Judge calls are cached separately: changing a question re-asks the judge but never re-runs the target. Judge errors are never cached.
+- New check status "error" (counts as failed, exit 1). summary.json reports target_cost_usd and judge_cost_usd separately, plus judge_calls, judge_cached and errored counts. --dry-run shows judge hits and misses separately (judge keys are only known when the target is cached, because the key includes the judged output).
+- Every verdict (answer, reason, model, cost, cached) is stored in the JSONL results, for comparing the judge with my own hand labels in Week 3.
+- Gotchas: YAML reads a bare `expect: yes` as the boolean True, so the check converts it back. Haiku 5.5 thinks by default and would use up a small max_tokens, so the judge section supports thinking: disabled.
+- Haiku example: 3 judge calls cost $0.000253 in total; the second run was fully cached at $0. The judge's reasons were honest about partial evidence (e.g. "plausibly evokes a compiler error, though the 2am time is never stated").
+- Small fix: every *_cost_usd field in summary.json is now always a float (0.0, never 0).
+- 141 tests pass.
