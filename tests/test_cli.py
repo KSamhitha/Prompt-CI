@@ -34,6 +34,7 @@ def test_haiku_dry_run_makes_no_calls(tmp_path):
     res = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"), "--dry-run")
     assert res.exit_code == 0, res.output
     assert "0 cache hits, 3 calls" in res.output and "nothing was called" in res.output
+    assert "Judge: 3 judge checks: 0 cache hits, 3 calls" in res.output
     assert not (tmp_path / "results").exists()
 
 
@@ -50,25 +51,53 @@ class HaikuCaller:
         return CallResult("Old pond\nfrog jumps in\nsplash", 10, 5, 0.0001, "claude-haiku-5-5")
 
 
+class HaikuJudge:
+    """Judge factory that answers yes, and records the questions and settings it was given."""
+
+    def __init__(self):
+        self.questions: list[str] = []
+        self.settings = []
+
+    def __call__(self, settings):
+        outer = self
+        outer.settings.append(settings)
+
+        class _J:
+            async def judge(self, question, content, context, *, timeout):
+                from prompt_ci.judge import Verdict
+
+                outer.questions.append(question)
+                return Verdict("yes", "The poem is about the topic.", settings.model, 120, 15, 0.0000195)
+
+        return _J()
+
+
 def test_haiku_checks_pass_then_rerun_from_cache_at_zero_cost(tmp_path, monkeypatch):
     from prompt_ci import runner as runner_mod
+    from prompt_ci.judge import JudgeSettings
 
-    caller = HaikuCaller()
+    caller, judge = HaikuCaller(), HaikuJudge()
     monkeypatch.setattr(runner_mod, "make_anthropic_caller", lambda: caller)
+    monkeypatch.setattr(runner_mod, "make_judge", judge)
     res = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
     assert res.exit_code == 0, res.output
     row = json.loads((tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert row["checks"] == [
+    assert row["checks"][:2] == [
         {"type": "line_count", "params": {"equals": 3}, "status": "pass", "passed": True, "detail": "3 lines (expected 3)"},
         {"type": "max_words", "params": {"n": 25}, "status": "pass", "passed": True, "detail": "6 words (max 25)"},
     ]
-    assert "Checks: 6/6 (100%) passed" in res.output and caller.calls == 3
+    judged = row["checks"][2]
+    assert judged["type"] == "llm_judge" and judged["status"] == "pass"
+    assert judged["verdict"]["question"] == "Is this poem about autumn leaves?"
+    assert judge.settings == [JudgeSettings("claude-haiku-5-5", 300, "disabled")]
+    assert "Checks: 9/9 (100%) passed" in res.output and caller.calls == 3 and len(judge.questions) == 3
 
     again = invoke(tmp_path, str(EXAMPLES / "haiku" / "suite.yaml"))
     assert again.exit_code == 0, again.output
-    assert caller.calls == 3  # all cached
+    assert caller.calls == 3 and len(judge.questions) == 3  # targets and judges all cached
     assert "3 cached" in again.output and "total cost $0.000000" in again.output
-    assert again.output.count("PASS") == 6
+    assert "Judge: 0 calls, 3 cached" in again.output
+    assert again.output.count("PASS") == 9
 
 
 def test_failing_example_exits_1_and_shows_the_failure(tmp_path):

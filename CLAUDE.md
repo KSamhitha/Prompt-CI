@@ -12,6 +12,9 @@ prompt-ci is a small, reusable Python 3.14 package and CLI that runs test suites
 - Every model call has a timeout. Cache aggressively. Never spend money in tests: mock all model calls (tests must pass with no network and no API key).
 - Log tokens, cost and latency for every call. Price from the model that actually answered (`response.model`), not the model requested.
 - Checks are never part of the cache key: changing a check must never cost a model call. Checks run on every result, cached or not. New checks go in the registry in `src/prompt_ci/checks.py` (a class with `type`, a Pydantic `Params` model and `check()`), and their params are validated when the suite loads.
+- LLM judge (`llm_judge` check, `src/prompt_ci/judge.py`): judges sit behind the small, model-agnostic `Judge` protocol (`judge(question, content, context) -> Verdict`), so another vendor's judge can be added later; `make_judge` picks the implementation. The check only builds the request (`prepare`) and reads the verdict (`decide`); the runner makes the call, so judge calls get the cache, `--max-cost` and the concurrency limit like targets do.
+- Judge verdicts are cached separately (`.prompt-ci-cache/judge/`, key = judge model + settings + rendered question + content + evidence + input). Changing a question must never re-run the target. A judge error (refusal, `max_tokens`, missing or invalid verdict, timeout) is a check `error`, never a yes or no, and is never cached. Every verdict goes into the JSONL check record (it's compared with hand labels later). Target cost and judge cost are reported separately.
+- The judge prompt treats the content, evidence and input as data and tells the judge to ignore instructions inside them (outputs may contain prompt injections). Don't weaken this.
 - `examples/failing/` fails on purpose (exit code 1). Don't "fix" it.
 - Plan before coding: show a short plan and the files you will touch. Run pytest before saying a task is done. Small commits with clear messages. Don't refactor unrelated code.
 
@@ -19,3 +22,6 @@ prompt-ci is a small, reusable Python 3.14 package and CLI that runs test suites
 - API version 2026-10-21 rejects `temperature`, `top_p` and `top_k` with a 400. Never send them.
 - Claude Sonnet 5.5 and Opus 5.5 reject forced `tool_choice` (`"any"` / `"tool"`). If structured output is needed, use `tool_choice: auto` with `strict: true` tools.
 - A response with `stop_reason == "max_tokens"` is cut off and must never be treated as a valid answer (record it as an error).
+- For structured output with no tool at all, use `output_config: {format: {type: "json_schema", schema: ...}}` (the judge does). Claude Haiku 5.5 supports it.
+- Claude Haiku 5.5 thinks by default, which uses up a small `max_tokens`; send `thinking: disabled` for short answers (accepted at effort `high` or below). Opus 5.5 and Sonnet 5.5 reject `disabled`.
+- PyYAML reads a bare `yes`/`no` as a boolean (`expect: yes` arrives as `True`); the `llm_judge` params convert it back.

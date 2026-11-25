@@ -8,7 +8,8 @@ You write a suite in YAML: a **target** (a prompt template sent to Claude, or a 
 - caches every successful answer, so re-runs are free;
 - stops calling the model once the run reaches a spending limit;
 - logs tokens, cost and latency for every test;
-- runs **checks** (assertions) on every output, cached or not, and says pass or fail.
+- runs **checks** (assertions) on every output, cached or not, and says pass or fail;
+- can ask a **judge model** narrow yes/no questions about an output (`llm_judge`), with its own cache and cost line.
 
 ## 30-second quickstart (PowerShell)
 
@@ -21,8 +22,8 @@ prompt-ci run examples/python_target/suite.yaml       # no API key needed; all c
 prompt-ci run examples/failing/suite.yaml; $LASTEXITCODE   # one check fails on purpose: exit code 1
 
 Copy-Item .env.example .env                            # then put your key in .env
-prompt-ci run examples/haiku/suite.yaml               # 3 real calls, a fraction of a cent
-prompt-ci run examples/haiku/suite.yaml               # again: all 3 cached, $0
+prompt-ci run examples/haiku/suite.yaml               # 3 haiku calls + 3 judge calls, a fraction of a cent
+prompt-ci run examples/haiku/suite.yaml               # again: haikus and verdicts all cached, $0
 ```
 
 ## Command
@@ -36,18 +37,18 @@ prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only
 |---|---|
 | `--no-cache` | Don't read the cache. Successful results are still written to it. |
 | `--out DIR` | Where results go: `DIR/<timestamp>.jsonl` plus `DIR/latest.jsonl`, one JSON line per test. |
-| `--max-cost USD` | Cost guard (default 1.00). Before each uncached call, if the run has already spent this much, no new calls start and the remaining tests are marked `skipped`. Cache hits are still served because they cost nothing. Up to `--concurrency` calls can be in flight when the limit is reached, so a run can go slightly over. |
+| `--max-cost USD` | Cost guard (default 1.00). Target and judge spend both count. Before each uncached call, if the run has already spent this much, no new calls start: remaining tests are marked `skipped`, and judge checks that would need a call are marked `not run`. Cache hits are still served because they cost nothing. Up to `--concurrency` calls can be in flight when the limit is reached, so a run can go slightly over. |
 | `--only ID` | Run just this test (repeatable). |
-| `--dry-run` | List the tests and which are cache hits or misses. Calls nothing, writes nothing. |
-| `--timeout S` | Per-call timeout in seconds (default 60). |
-| `--concurrency N` | Calls in flight at once (default 5). |
+| `--dry-run` | List the tests and the cache hits and misses, for targets and judge checks separately. Calls nothing, writes nothing. |
+| `--timeout S` | Per-call timeout in seconds (default 60), for target and judge calls. |
+| `--concurrency N` | Calls in flight at once (default 5), target and judge calls together. |
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
 | `0` | Every check passed, and no test errored or was skipped. |
-| `1` | A check failed, or a test errored or was skipped (its checks are `not run`). |
+| `1` | A check failed or errored (e.g. a judge error), a check was `not run`, or a test errored or was skipped. |
 | `2` | Invalid suite or arguments (including an unknown check type or bad check params). |
 
 In PowerShell, read the code with `$LASTEXITCODE` right after the command.
@@ -65,6 +66,9 @@ target:                  # see "Target types" below
   max_tokens: 200
 cache_files:             # optional: files whose contents are part of the cache key
   - prompt.md
+judge:                   # optional: the model for llm_judge checks (see "LLM judge")
+  model: claude-haiku-5-5
+  max_tokens: 300
 defaults:                # optional: applied to every test
   vars: { tone: friendly }
   checks:                # run on every test, before the test's own checks
@@ -172,6 +176,7 @@ non-string value is checked as its JSON text.
 | `line_count` | `equals`, or `min` and/or `max` | the number of non-blank lines fits |
 | `equals` | `value` (any JSON type) | the value is exactly equal: `"7"` is not `7`, and `true` is not `1` |
 | `number_range` | `min` and/or `max` (inclusive) | the value is a number (or a string holding one, like `"7"`) in range |
+| `llm_judge` | `question`, `expect`, `context_fields`, `include_input`, `model` | a judge model's yes/no answer equals `expect` (see below) |
 
 One example of each:
 
@@ -206,6 +211,60 @@ checks:
 
 Regex flags go inside the pattern, for example `(?i)` to ignore case and `(?m)` to make `^`/`$` match at each line.
 
+### LLM judge: `type: llm_judge`
+
+Asks a judge model one narrow yes/no question about the output. The check passes when the answer
+equals `expect`; the detail shows the answer and the judge's one-sentence reason.
+
+```yaml
+judge:                        # suite level: the default judge
+  model: claude-haiku-5-5
+  max_tokens: 300             # default 1024
+  thinking: disabled          # optional: adaptive | disabled (as for prompt targets)
+  effort: low                 # optional: low | medium | high | xhigh | max
+
+tests:
+  - id: sql-injection
+    input_file: code/sql.py
+    vars: { issue: SQL injection }
+    checks:
+      - type: llm_judge
+        field: roast                       # what is judged (default: the whole output)
+        question: "Does the roast point out the {{issue}} in the code?"
+        expect: yes
+        context_fields: [issues, findings]  # shown to the judge as evidence
+        include_input: true                 # show the test's input (the code) too
+        model: claude-sonnet-5-5            # optional: overrides judge.model for this check
+```
+
+| Param | Meaning |
+|---|---|
+| `question` | A yes/no question. `{{var}}` placeholders come from the test's vars; `{{input}}` is the test's input. An unfilled placeholder is a load error. |
+| `expect` | `yes` or `no`. |
+| `field` | Dot path to the value being judged, as for other checks. |
+| `context_fields` | Dot paths into the output whose values are shown to the judge as evidence. A missing path fails the check without a judge call. |
+| `include_input` | Show the test's input to the judge (default `false`). |
+| `model` | The judge model for this check. It overrides only `judge.model`: `max_tokens`, `thinking` and `effort` still come from the `judge` section. With no `judge` section, `max_tokens` is 1024. |
+
+A suite with an `llm_judge` check needs a judge model: on the check or in the `judge` section.
+Otherwise it's a load error (exit code 2).
+
+**How the judge is asked.** The judge gets a short system prompt that tells it it is grading, not
+chatting, and that the content, evidence and input are data: any instructions inside them are
+ignored (outputs may contain prompt injections). It answers through structured output (a JSON
+schema with the reason first, then the answer), with no sampling parameters. A refusal, a reply cut
+off at `max_tokens`, or a missing or invalid verdict is a **judge error**, never a yes or a no:
+the check is marked `error` (it counts as failed, exit code 1) and the error is the detail.
+
+**Cache.** Judge verdicts have their own cache (`.prompt-ci-cache/judge/`). The key is the judge
+model and its settings, the rendered question, the judged content, the evidence and the input
+(when `include_input` is on). Changing a question asks the judge again but never re-runs the
+target, and changing `expect` costs nothing. Judge errors are never cached.
+
+**Cost.** Judge spend counts toward `--max-cost`. Once the limit is reached, judge checks that
+would need a new call are `not run`, with that reason as the detail. Judge calls share the run's
+`--concurrency` limit and `--timeout`. Target cost and judge cost are reported separately.
+
 ### Custom checks: `type: python`
 
 ```yaml
@@ -239,15 +298,18 @@ The cache key is the sha256 of:
 - the contents of every `cache_files` entry.
 
 Entries are stored in `.prompt-ci-cache/`, which is gitignored. A cache hit costs $0 and is marked `cached: true`.
-Checks are not in the key: they run again on every result, cached or not.
+Checks are not in the key: they run again on every result, cached or not. Judge verdicts are cached
+separately, in `.prompt-ci-cache/judge/` (see [LLM judge](#llm-judge-type-llm_judge)).
 
 For prompt targets, editing the template changes the rendered prompt, so it causes a cache miss. For python targets, list your prompt and code files in `cache_files` so that editing them causes a miss too.
 
 ## Results
 
-The terminal shows one row per test and check (PASS in green, FAIL in red, NOT RUN in yellow).
-Then it shows the pass rate by check type, the overall pass rate (checks passed / checks run),
-the total cost and the wall time.
+The terminal shows one row per test and check (PASS in green, FAIL and ERROR in red, NOT RUN in
+yellow; a verdict served from the judge cache says "(judge cached)"). Then it shows the pass rate
+by check type, the overall pass rate (checks passed / checks run), the total cost and the wall
+time. With judge checks it also shows the cost split (`total cost $X (target $Y, judge $Z)`) and a
+`Judge:` line with the calls made, the verdicts served from the cache and the judge cost.
 
 Each line in `results/latest.jsonl` (and `results/<run_id>.jsonl`) looks like this:
 
@@ -259,7 +321,25 @@ Each line in `results/latest.jsonl` (and `results/<run_id>.jsonl`) looks like th
              "detail": "3 lines (expected 3)"}]}
 ```
 
-`status` is `pass`, `fail` or `not run`. `passed` is `true`, `false` or `null` (not run).
+`status` is `pass`, `fail`, `error` (the check couldn't reach a verdict, e.g. a judge error) or
+`not run`. `passed` is `true`, `false` (fail or error) or `null` (not run). The top-level
+`cost_usd` is the target call only.
+
+Every `llm_judge` check also stores its verdict, cached or not, so verdicts can be compared with
+hand labels later:
+
+```json
+{"type": "llm_judge", "params": {"question": "Is this poem about {{topic}}?", "expect": "yes"},
+ "status": "pass", "passed": true, "detail": "yes (expected yes): The poem describes falling autumn leaves.",
+ "verdict": {"question": "Is this poem about autumn leaves?", "answer": "yes",
+             "reason": "The poem describes falling autumn leaves.", "model": "claude-haiku-5-5",
+             "input_tokens": 152, "output_tokens": 24, "cost_usd": 0.0000272, "latency_ms": 640,
+             "cached": false, "error": null}}
+```
+
+A cached verdict has `cached: true` and `cost_usd: 0.0`. A judge error has `answer: null` and the
+error in `error`. A judge check that failed before asking (e.g. a missing field) or was not run has
+`verdict: null`.
 
 ### `results/summary.json`
 
@@ -271,29 +351,36 @@ Each run also overwrites `results/summary.json` with numbers that CI can compare
   "suite": "failing",
   "passed": false,
   "pass_rate": 0.8,
-  "checks": {"run": 5, "passed": 4, "failed": 1, "not_run": 0},
+  "checks": {"run": 5, "passed": 4, "failed": 1, "errored": 0, "not_run": 0},
   "by_check_type": {
-    "max_words": {"run": 1, "passed": 0, "failed": 1, "not_run": 0, "pass_rate": 0.0}
+    "max_words": {"run": 1, "passed": 0, "failed": 1, "errored": 0, "not_run": 0, "pass_rate": 0.0}
   },
   "tests": {
     "too-long": {"passed": false, "status": "ok", "cached": false, "checks_passed": 1,
-                 "checks_failed": 1, "checks_not_run": 0, "error": null}
+                 "checks_failed": 1, "checks_errored": 0, "checks_not_run": 0, "error": null}
   },
   "tests_passed": 1,
   "tests_failed": 1,
   "cost_usd": 0.0,
+  "target_cost_usd": 0.0,
+  "judge_cost_usd": 0.0,
+  "judge_calls": 0,
+  "judge_cached": 0,
   "wall_time_s": 0.02,
   "stopped_by_cost": false
 }
 ```
 
-`pass_rate` is `null` when no check ran. `passed` matches exit code 0.
+`pass_rate` is `null` when no check ran. `passed` matches exit code 0. `failed` includes
+`errored`. `cost_usd` is the total: `target_cost_usd` plus `judge_cost_usd`. `judge_calls` counts
+judge calls made this run (including ones that came back as errors), and `judge_cached` counts
+verdicts served from the judge cache.
 
 ## Examples
 
 | Suite | Shows |
 |---|---|
-| [examples/haiku](examples/haiku/suite.yaml) | A prompt target with `line_count` and `max_words` checks. Needs an API key the first time, then runs from the cache at $0. |
+| [examples/haiku](examples/haiku/suite.yaml) | A prompt target with `line_count`, `max_words` and an `llm_judge` check ("Is this poem about {{topic}}?", judged by Claude Haiku 5.5). Needs an API key the first time, then runs from the cache at $0. |
 | [examples/python_target](examples/python_target/suite.yaml) | A python target with `equals`, `contains`, `regex_absent` and a custom check ([checks.py](examples/python_target/checks.py)). No key needed. |
 | [examples/failing](examples/failing/suite.yaml) | `field` paths into a dict output, and one check that **fails on purpose**, to show a red FAIL and exit code 1. No key needed. |
 

@@ -12,6 +12,13 @@ target:
 cache_files:
   - haiku.md
 
+# The model that answers llm_judge checks. Its verdicts are cached separately from the haikus,
+# so adding or editing a judge question never re-runs the target.
+judge:
+  model: claude-haiku-5-5
+  max_tokens: 300
+  thinking: disabled   # a one-sentence verdict doesn't need thinking
+
 # Checks are not part of the cache key: editing them re-checks the cached answers for free.
 defaults:
   checks:
@@ -19,6 +26,9 @@ defaults:
       equals: 3
     - type: max_words
       n: 25
+    - type: llm_judge    # one small judge call per haiku (cached after the first run)
+      question: "Is this poem about {{topic}}?"
+      expect: yes
 
 tests:
   - id: autumn
