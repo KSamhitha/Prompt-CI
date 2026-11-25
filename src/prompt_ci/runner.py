@@ -64,8 +64,32 @@ class RunReport:
     run_id: str = field(default_factory=new_run_id)
 
     @property
-    def total_cost(self) -> float:
+    def target_cost(self) -> float:
         return sum(r.cost_usd or 0.0 for r in self.results)
+
+    def verdicts(self) -> list[dict[str, Any]]:
+        return [c["verdict"] for r in self.results for c in r.checks if c.get("verdict")]
+
+    @property
+    def judge_cost(self) -> float:
+        return sum(v["cost_usd"] or 0.0 for v in self.verdicts() if not v["cached"])
+
+    @property
+    def judge_calls(self) -> int:
+        """Judge calls made this run (including ones that came back as errors)."""
+        return sum(not v["cached"] for v in self.verdicts())
+
+    @property
+    def judge_cached(self) -> int:
+        return sum(v["cached"] for v in self.verdicts())
+
+    @property
+    def has_judge_checks(self) -> bool:
+        return any(c["type"] == "llm_judge" for r in self.results for c in r.checks)
+
+    @property
+    def total_cost(self) -> float:
+        return self.target_cost + self.judge_cost
 
     def count(self, status: str) -> int:
         return sum(r.status == status for r in self.results)
@@ -87,16 +111,18 @@ class RunReport:
         return self.count_checks(PASS) / self.checks_run if self.checks_run else None
 
     def by_check_type(self) -> dict[str, dict[str, Any]]:
-        """Per check type: how many ran, passed, failed, weren't run, and the pass rate."""
+        """Per check type: how many ran, passed, failed (errors included), errored, weren't run, and
+        the pass rate."""
         out: dict[str, dict[str, Any]] = {}
         for r in self.results:
             for c in r.checks:
-                row = out.setdefault(c["type"], {"run": 0, "passed": 0, "failed": 0, "not_run": 0})
+                row = out.setdefault(c["type"], {"run": 0, "passed": 0, "failed": 0, "errored": 0, "not_run": 0})
                 if c["status"] == NOT_RUN:
                     row["not_run"] += 1
                 else:
                     row["run"] += 1
                     row["passed" if c["status"] == PASS else "failed"] += 1
+                    row["errored"] += c["status"] == ERROR
         for row in out.values():
             row["pass_rate"] = row["passed"] / row["run"] if row["run"] else None
         return dict(sorted(out.items()))
@@ -131,10 +157,36 @@ class PlanItem:
     cache: str  # "hit" | "miss" | "miss (--no-cache)" | "error"
     key: str | None = None
     error: str | None = None
+    judge_hits: int = 0
+    judge_misses: int = 0  # judge calls a run would make (some only after the target answers)
+    judge_after_target: int = 0  # of the misses: unknown until the target answers, so counted as calls
+
+
+def _plan_judges(suite: Suite, case: Case, item: PlanItem, cache: Cache, use_cache: bool) -> None:
+    """Judge hits/misses for one test. A judge key needs the target's output, so it is only known
+    when the target is a cache hit; otherwise every judge check counts as a call."""
+    specs = [s for s in suite.checks_for(case) if isinstance(s.check, LlmJudge)]
+    if not specs or item.cache == "error":
+        return
+    entry = cache.get(item.key) if item.cache == "hit" else None
+    if entry is None:
+        item.judge_misses = item.judge_after_target = len(specs)
+        return
+    judge_cache = judge_cache_for(cache)
+    context = make_context(case.id, suite.input_for(case), suite.vars_for(case), suite.base_dir)
+    for spec in specs:
+        req = spec.check.prepare(entry.get("output"), context)
+        if isinstance(req, CheckResult):
+            continue  # fails without a judge call (e.g. a missing field)
+        if use_cache and judge_cache.has(judge_cache_key(req)):
+            item.judge_hits += 1
+        else:
+            item.judge_misses += 1
 
 
 def plan(suite: Suite, cache: Cache, *, use_cache: bool = True, only: list[str] | None = None) -> list[PlanItem]:
-    """What a run would do. Reads the cache index only: no model call, no import of the target."""
+    """What a run would do, for targets and judges. Reads the caches only: no model call, no import
+    of the target."""
     items = []
     for case in select_tests(suite, only):
         try:
@@ -146,7 +198,9 @@ def plan(suite: Suite, cache: Cache, *, use_cache: bool = True, only: list[str] 
             status = "miss (--no-cache)"
         else:
             status = "hit" if cache.has(key) else "miss"
-        items.append(PlanItem(case.id, status, key))
+        item = PlanItem(case.id, status, key)
+        _plan_judges(suite, case, item, cache, use_cache)
+        items.append(item)
     return items
 
 

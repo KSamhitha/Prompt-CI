@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from prompt_ci.cli import app
@@ -123,14 +124,136 @@ def test_summary_json(tmp_path):
     assert summary["suite"] == "checked"
     assert summary["passed"] is False
     assert summary["pass_rate"] == 0.8
-    assert summary["checks"] == {"run": 5, "passed": 4, "failed": 1, "not_run": 0}
-    assert summary["by_check_type"]["max_words"] == {"run": 1, "passed": 0, "failed": 1, "not_run": 0, "pass_rate": 0.0}
+    assert summary["checks"] == {"run": 5, "passed": 4, "failed": 1, "errored": 0, "not_run": 0}
+    assert summary["by_check_type"]["max_words"] == {"run": 1, "passed": 0, "failed": 1, "errored": 0, "not_run": 0,
+                                                     "pass_rate": 0.0}
     assert summary["by_check_type"]["min_words"]["pass_rate"] == 1.0
     assert summary["tests"]["short"]["passed"] is True
     assert summary["tests"]["long"] == {"passed": False, "status": "ok", "cached": False, "checks_passed": 1,
-                                        "checks_failed": 1, "checks_not_run": 0, "error": None}
+                                        "checks_failed": 1, "checks_errored": 0, "checks_not_run": 0, "error": None}
     assert (summary["tests_passed"], summary["tests_failed"]) == (1, 1)
     assert summary["cost_usd"] == 0.0
+    assert (summary["target_cost_usd"], summary["judge_cost_usd"]) == (0.0, 0.0)
+    assert (summary["judge_calls"], summary["judge_cached"]) == (0, 0)
+
+
+JUDGED_SUITE = """\
+name: judged
+target: {type: python, function: "echo_mod_cli:fn"}
+judge: {model: claude-haiku-5-5, max_tokens: 300}
+defaults:
+  checks:
+    - {type: llm_judge, field: text, question: "Is '{{input}}' about shipping?", expect: yes}
+tests:
+  - id: short
+    input: ship it
+  - id: long
+    input: this sentence is far too long
+"""
+
+
+class CliJudge:
+    """Judge factory for CLI tests: yes for anything mentioning 'ship', a refusal for 'refuse'."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, settings):
+        outer = self
+
+        class _J:
+            async def judge(self, question, content, context, *, timeout):
+                from prompt_ci.judge import Verdict
+
+                outer.calls += 1
+                if "refuse" in content:
+                    return Verdict(None, model=settings.model, input_tokens=50, cost_usd=0.000005, error="judge refused")
+                answer = "yes" if "ship" in content else "no"
+                return Verdict(answer, f"Says {answer}.", settings.model, 50, 10, 0.00001)
+
+        return _J()
+
+
+def test_judge_reporting_jsonl_summary_and_terminal(tmp_path, monkeypatch):
+    from prompt_ci import runner as runner_mod
+
+    judge = CliJudge()
+    monkeypatch.setattr(runner_mod, "make_judge", judge)
+    res = invoke(tmp_path, checked_suite(tmp_path, JUDGED_SUITE))
+    assert res.exit_code == 1, res.output  # 'long' is judged "no"
+    assert judge.calls == 2
+    assert "total cost $0.000020 (target $0.000000, judge $0.000020)" in res.output
+    assert "Judge: 2 calls, 0 cached, cost $0.000020" in res.output
+
+    rows = [json.loads(line) for line in (tmp_path / "results" / "latest.jsonl").read_text(encoding="utf-8").splitlines()]
+    check = rows[0]["checks"][0]
+    assert check["status"] == "pass" and check["detail"] == "yes (expected yes): Says yes."
+    assert check["verdict"] == {"question": "Is 'ship it' about shipping?", "answer": "yes", "reason": "Says yes.",
+                                "model": "claude-haiku-5-5", "input_tokens": 50, "output_tokens": 10,
+                                "cost_usd": 0.00001, "latency_ms": check["verdict"]["latency_ms"], "cached": False,
+                                "error": None}
+    assert rows[1]["checks"][0]["status"] == "fail" and rows[1]["cost_usd"] == 0.0  # target cost stays separate
+
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["judge_calls"] == 2 and summary["judge_cached"] == 0
+    assert summary["judge_cost_usd"] == pytest.approx(0.00002) and summary["target_cost_usd"] == 0.0
+    assert summary["cost_usd"] == pytest.approx(0.00002)
+
+    again = invoke(tmp_path, checked_suite(tmp_path, JUDGED_SUITE))
+    assert judge.calls == 2
+    assert "Judge: 0 calls, 2 cached, cost $0.000000" in again.output and "total cost $0.000000" in again.output
+    assert "(judge cached)" in again.output
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    assert (summary["judge_calls"], summary["judge_cached"], summary["judge_cost_usd"]) == (0, 2, 0.0)
+
+
+def test_judge_error_shows_error_and_exits_1(tmp_path, monkeypatch):
+    from prompt_ci import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "make_judge", CliJudge())
+    suite = JUDGED_SUITE.replace("input: this sentence is far too long", "input: ship it, or refuse")
+    res = invoke(tmp_path, checked_suite(tmp_path, suite))
+    assert res.exit_code == 1 and "ERROR" in res.output and "judge error: judge refused" in res.output
+    assert "Checks: 1/2 (50%) passed, 1 errored" in res.output
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["checks"] == {"run": 2, "passed": 1, "failed": 1, "errored": 1, "not_run": 0}
+    assert summary["by_check_type"]["llm_judge"]["errored"] == 1
+    assert summary["judge_calls"] == 2 and summary["judge_cost_usd"] == pytest.approx(0.000015)
+
+
+def test_judge_not_run_by_max_cost_is_reported(tmp_path, monkeypatch):
+    from prompt_ci import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "make_judge", CliJudge())
+    res = invoke(tmp_path, checked_suite(tmp_path, JUDGED_SUITE), "--max-cost", "0.000001", "--concurrency", "1")
+    assert res.exit_code == 1, res.output
+    assert "NOT RUN" in res.output and "not run: judge call not made" in res.output
+    assert "did not run 1 judge check(s)" in res.output
+    summary = json.loads((tmp_path / "results" / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stopped_by_cost"] is True and summary["judge_calls"] == 1 and summary["checks"]["not_run"] == 1
+
+
+def test_dry_run_reports_judge_hits_and_misses_separately(tmp_path, monkeypatch):
+    from prompt_ci import runner as runner_mod
+
+    judge = CliJudge()
+    monkeypatch.setattr(runner_mod, "make_judge", judge)
+    path = checked_suite(tmp_path, JUDGED_SUITE)
+    res = invoke(tmp_path, path, "--dry-run")
+    assert res.exit_code == 0, res.output
+    assert "0 cache hits, 2 calls" in res.output
+    assert "Judge: 2 judge checks: 0 cache hits, 2 calls (2 known only after the target answers)" in res.output
+
+    invoke(tmp_path, path)  # fills both caches
+    assert judge.calls == 2
+    res = invoke(tmp_path, path, "--dry-run")
+    assert "2 cache hits, 0 calls" in res.output and "Judge: 2 judge checks: 2 cache hits, 0 calls." in res.output
+
+    # A new question: targets still hit, judges miss. Nothing is called by the dry run.
+    (Path(path)).write_text(JUDGED_SUITE.replace("about shipping?", "about boats?"), encoding="utf-8")
+    res = invoke(tmp_path, path, "--dry-run")
+    assert "2 cache hits, 0 calls" in res.output and "Judge: 2 judge checks: 0 cache hits, 2 calls." in res.output
+    assert judge.calls == 2 and "nothing was called" in res.output
 
 
 def test_invalid_suite_exits_2_with_a_clear_message(tmp_path):
