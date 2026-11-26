@@ -41,7 +41,8 @@ PromptCaller = Callable[[PromptTarget, str, float], Awaitable[CallResult]]
 # --- prompt target ---------------------------------------------------------------------------------
 
 
-NO_CREDENTIALS = "no Claude API credentials: set ANTHROPIC_API_KEY in the environment or a .env file"
+NO_CREDENTIALS = ("no Claude API credentials: set ANTHROPIC_API_KEY in the environment or a .env file in the "
+                  "current folder, or point the suite's env_file at the .env that holds it")
 
 
 def has_credentials() -> bool:

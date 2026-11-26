@@ -113,12 +113,22 @@ class Suite(_Strict):
     name: str = Field(min_length=1)
     target: Target
     cache_files: list[str] = Field(default_factory=list)
+    # .env file(s) to load before anything runs, relative to the suite file. Credentials, not
+    # behaviour: never part of the cache key. Variables already set always win (see prompt_ci.env).
+    env_file: str | list[str] | None = None
     judge: JudgeConfig | None = None
     defaults: Defaults = Field(default_factory=Defaults)
     tests: list[Case] = Field(min_length=1)
 
     _base_dir: Path = PrivateAttr(default_factory=Path.cwd)
     _path: Path | None = PrivateAttr(default=None)
+
+    @field_validator("env_file")
+    @classmethod
+    def _env_file_not_blank(cls, v: str | list[str] | None) -> str | list[str] | None:
+        if v is not None and any(not p.strip() for p in ([v] if isinstance(v, str) else v)):
+            raise ValueError("paths must not be blank")
+        return v
 
     @model_validator(mode="after")
     def _unique_ids(self) -> "Suite":
@@ -137,6 +147,13 @@ class Suite(_Strict):
     @property
     def path(self) -> Path | None:
         return self._path
+
+    @property
+    def env_files(self) -> list[str]:
+        """env_file as a list, in load order, as written in the suite."""
+        if self.env_file is None:
+            return []
+        return [self.env_file] if isinstance(self.env_file, str) else list(self.env_file)
 
     def resolve(self, relative: str) -> Path:
         p = Path(relative)
@@ -234,13 +251,13 @@ def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
     for i, case in enumerate(suite.tests):
         # A judge question's {{placeholders}} must be filled by the test's vars (or be {{input}}).
         available = {"input", *suite.vars_for(case)}
-        for where, specs in (("defaults", suite.defaults.checks), (f"tests[{i}] (id={case.id!r})", case.checks)):
+        for owner, specs in (("defaults", suite.defaults.checks), (f"tests[{i}] (id={case.id!r})", case.checks)):
             for j, spec in enumerate(specs):
                 if isinstance(spec._check, LlmJudge):
                     missing = [n for n in spec._check.question_placeholders() if n not in available]
                     if missing:
                         names = ", ".join(f"{{{{{n}}}}}" for n in missing)
-                        problems.append(f"{where}.checks[{j}] (llm_judge).question: no value for {names} "
+                        problems.append(f"{owner}.checks[{j}] (llm_judge).question: no value for {names} "
                                         f"in test {case.id!r}; add them to its vars or defaults.vars")
 
     template: str | None = None
@@ -253,6 +270,11 @@ def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
     for i, f in enumerate(suite.cache_files):
         if not suite.resolve(f).is_file():
             problems.append(f"cache_files[{i}]: file not found: {suite.resolve(f)}")
+    single = isinstance(suite.env_file, str)
+    for i, f in enumerate(suite.env_files):
+        p = suite.resolve(f).resolve()
+        if not p.is_file():
+            problems.append(f"{'env_file' if single else f'env_file[{i}]'}: file not found: {p}")
     for i, case in enumerate(suite.tests):
         label = f"tests[{i}] (id={case.id!r})"
         if case.input_file is not None and not suite.resolve(case.input_file).is_file():

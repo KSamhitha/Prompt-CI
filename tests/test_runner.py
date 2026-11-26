@@ -203,4 +203,6 @@ def test_missing_credentials_is_a_clear_per_test_error(make_suite, cache, monkey
         monkeypatch.delenv(v, raising=False)
     suite = make_suite(PROMPT_SUITE, **{"prompt.md": PROMPT})
     report = run_suite(suite, cache=cache)  # real caller; the fixture fails the test if a client is built
-    assert [r.error for r in report.results] == ["no Claude API credentials: set ANTHROPIC_API_KEY in the environment or a .env file"] * 3
+    assert [r.error for r in report.results] == [
+        "no Claude API credentials: set ANTHROPIC_API_KEY in the environment or a .env file in the current folder, "
+        "or point the suite's env_file at the .env that holds it"] * 3

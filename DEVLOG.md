@@ -38,3 +38,10 @@
 - Haiku example: 3 judge calls cost $0.000253 in total; the second run was fully cached at $0. The judge's reasons were honest about partial evidence (e.g. "plausibly evokes a compiler error, though the 2am time is never stated").
 - Small fix: every *_cost_usd field in summary.json is now always a float (0.0, never 0).
 - 141 tests pass.
+
+### Day 9 follow-up (Thu 26 Nov): suite-level env_file
+- Bug: in the Code Roaster suite every judge check errored with "no Claude API credentials". The key lives in ../api/.env, which only the project's adapter loaded, and only on an uncached roast. With every roast cached, nothing loaded it.
+- Fix: suites can list `env_file` (a path or a list, relative to the suite). The files are loaded before anything runs. Precedence: real environment, then env_files in order, then the cwd .env; nothing is overridden. A missing file is exit 2 and names the resolved path.
+- Only names are shown ("env: loaded ../api/.env (1 variable: ANTHROPIC_API_KEY)"), never values. Not part of the cache key. The credentials error now suggests env_file.
+- Also fixed: a suite error's header named the last test instead of the suite file.
+- New tests use fake sentinel values and check they never reach the output, JSONL or summary.json; one runs the real judge code with a fake client to show it gets a key that exists only in the env_file.

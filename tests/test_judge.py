@@ -281,7 +281,7 @@ def test_claude_judge_without_credentials_is_an_error(monkeypatch, tmp_path):
     for var in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
         monkeypatch.delenv(var, raising=False)
     v = asyncio.run(ClaudeJudge(SETTINGS).judge("q?", "c", JudgeContext(), timeout=5))
-    assert not v.ok and "no Claude API credentials" in v.error
+    assert not v.ok and "no Claude API credentials" in v.error and "env_file" in v.error
 
 
 # --- judge cache --------------------------------------------------------------------------------------

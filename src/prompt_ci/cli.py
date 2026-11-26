@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from prompt_ci.cache import DEFAULT_CACHE_DIR, Cache
+from prompt_ci.env import format_env_line, load_env_files
 from prompt_ci.output import print_plan, print_summary, write_results, write_summary
 from prompt_ci.runner import DEFAULT_CONCURRENCY, DEFAULT_MAX_COST, DEFAULT_TIMEOUT_S, UnknownTestError, plan, run_suite
 from prompt_ci.suite import SuiteError, load_suite
@@ -42,13 +43,19 @@ def run(
     """Run a suite."""
     console = Console()
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(name)s %(message)s")
-    load_dotenv(find_dotenv(usecwd=True), override=False)  # ANTHROPIC_API_KEY from .env if not already set
 
     try:
-        suite = load_suite(suite_path)
+        suite = load_suite(suite_path)  # reads no environment variables and creates no client
     except SuiteError as e:
         console.print(f"[bold red]Invalid suite:[/bold red] {escape(str(e))}", highlight=False)
         raise typer.Exit(EXIT_INVALID)
+
+    # Credentials, before any target, check or judge runs. Precedence: the real environment, then
+    # the suite's env_file(s) in order, then .env in the current folder. Nothing is overridden, and
+    # only file and variable names are printed, never values.
+    for load in load_env_files([(f, suite.resolve(f).resolve()) for f in suite.env_files]):
+        console.print(f"[dim]{escape(format_env_line(load))}[/dim]", highlight=False)
+    load_dotenv(find_dotenv(usecwd=True), override=False)
 
     cache = Cache(cache_dir)
     try:

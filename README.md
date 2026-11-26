@@ -53,7 +53,7 @@ Exit codes:
 
 In PowerShell, read the code with `$LASTEXITCODE` right after the command.
 
-`ANTHROPIC_API_KEY` comes from the environment, or from a `.env` file in the current folder (see `.env.example`).
+`ANTHROPIC_API_KEY` comes from the environment, from a suite's `env_file` (see [Environment files](#environment-files-env_file)), or from a `.env` file in the current folder (see `.env.example`).
 
 ## Suite format
 
@@ -66,6 +66,7 @@ target:                  # see "Target types" below
   max_tokens: 200
 cache_files:             # optional: files whose contents are part of the cache key
   - prompt.md
+env_file: ../api/.env    # optional: a path or a list of paths (see "Environment files")
 judge:                   # optional: the model for llm_judge checks (see "LLM judge")
   model: claude-haiku-5-5
   max_tokens: 300
@@ -84,12 +85,35 @@ tests:
         value: leaves
 ```
 
-Paths (`prompt`, `cache_files`, `input_file`, `python_path`) are relative to the suite file. Unknown keys are errors, so a typo fails loudly. Every validation error names the field and the test, for example:
+Paths (`prompt`, `cache_files`, `env_file`, `input_file`, `python_path`) are relative to the suite file. Unknown keys are errors, so a typo fails loudly. Every validation error names the field and the test, for example:
 
 ```
 tests[1] (id='compiler').vars: no value for placeholder(s) {{topic}}; add them to the test's vars or defaults.vars
 target.max_tokens: is required
 ```
+
+### Environment files: `env_file`
+
+If your project keeps its key in its own `.env` file, point the suite at it, so judge checks and prompt targets have credentials even when every target result is cached:
+
+```yaml
+env_file: ../api/.env          # or a list: [../api/.env, ../shared/.env]
+```
+
+The files are loaded once the suite is valid, before any target, check or judge runs. A variable that is already set is **never overridden**. That gives this order, highest first:
+
+1. Variables already set in the real environment.
+2. The suite's `env_file`s, in the order listed (an earlier file wins over a later one).
+3. The `.env` in the current folder.
+
+A listed file that doesn't exist is a suite error (exit code 2) that names the full path it looked for. Each loaded file gets one line in normal runs and in `--dry-run`. The line shows **names only, never values**:
+
+```
+env: loaded ../api/.env (1 variable: ANTHROPIC_API_KEY)
+env: loaded ../shared/.env (1 variable: LOG_LEVEL; already set, kept: ANTHROPIC_API_KEY)
+```
+
+Values are never printed, logged or written to the JSONL or `summary.json`. `env_file` is not part of the cache key: it holds credentials, which don't change the answers.
 
 ## Target types
 

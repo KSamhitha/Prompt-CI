@@ -9,6 +9,7 @@ prompt-ci is a small, reusable Python 3.14 package and CLI that runs test suites
 
 ## Rules
 - No secrets in code. `ANTHROPIC_API_KEY` comes from the environment or a `.env` file. Keep `.env.example` up to date; `.env` stays in `.gitignore`.
+- Suite `env_file` (`src/prompt_ci/env.py`): one path or a list, relative to the suite, loaded by the CLI after the suite validates and before anything runs. Nothing is ever overridden: real environment, then the env_files in order, then the cwd `.env`. A missing file is a suite error (exit 2). Print file and variable names only, never values (not in the terminal, logs, JSONL, summary.json or errors). Not part of the cache key. Nothing may read the key or create an Anthropic client at import time or while parsing the suite.
 - Every model call has a timeout. Cache aggressively. Never spend money in tests: mock all model calls (tests must pass with no network and no API key).
 - Log tokens, cost and latency for every call. Price from the model that actually answered (`response.model`), not the model requested.
 - Checks are never part of the cache key: changing a check must never cost a model call. Checks run on every result, cached or not. New checks go in the registry in `src/prompt_ci/checks.py` (a class with `type`, a Pydantic `Params` model and `check()`), and their params are validated when the suite loads.
