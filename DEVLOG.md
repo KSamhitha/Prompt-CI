@@ -70,3 +70,16 @@
 - Found while labelling the example by hand: PowerShell sends a BOM when piping input, which showed the key help three times. Enter, space and the BOM are now ignored at the prompt.
 - examples/hand_labels/results.jsonl: 3 roasts x 2 questions, written by the real runner with a fake judge.
 - 209 tests pass.
+
+
+## Day 12, part A (Fri 27 Nov): calibrating the judge against my labels
+- New `prompt-ci calibrate RESULTS.jsonl LABELS.jsonl [--markdown] [--json]`: how often the judge's answer (yes/no, not pass/fail) agrees with mine, per question and overall.
+- Matching reuses label's code: `load_items` builds the items and hashes, and the results-file parsing plus check naming moved into `read_judge_checks`, which both commands use. So calibrate can't key a label differently from how `label` wrote it.
+- Each judged check lands in exactly one bucket: unlabelled, stale, skipped, unsure, judge error, or compared. Only "compared" counts towards agreement; the others are counted per question. Labels for checks not in the results file go in a note, by test id.
+- Stats: agreement, Cohen's kappa and a 2x2 table. Kappa is n/a when n = 0 or when both raters used one answer only (chance agreement is 1). If just one side used a single answer, kappa is still computable (0 or below).
+- The sample is tiny, so agreement gets a Wilson 95% interval: 4/5 is "80%", but the interval is 38%-96%. The tests check it against known values (4/5, 10/10, 0/10, 122/127), and kappa against a hand-worked table (7/10 observed, 0.5 expected, kappa 0.4).
+- Disagreements show the judge's reason and my note, plus the first 300 characters of the content; unsure items come after, with my notes. Markdown leads with a one-line headline. JSON has the numbers and the cases.
+- Gotcha: an 11-column table didn't fit an 80-column console, so the counts that are left out now get their own "Not compared" table. A `[check_name]` after the test id was eaten as Rich markup. Checked by hand with PYTHONIOENCODING=cp1252: ASCII borders, and the roast's emoji prints as `?` with no crash.
+- examples/hand_labels/labels.jsonl: 6 example labels, written with the real `Labels.append` (real hashes). Result: 4/5 agree (80%; 95% CI 38%-96%), kappa 0.55, one disagreement, one unsure.
+- Gotcha: in PowerShell 5.1, double quotes inside a here-string commit message get split into extra arguments; commit with `-F file` instead.
+- 228 tests pass.

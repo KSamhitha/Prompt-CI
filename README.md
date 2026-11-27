@@ -33,10 +33,12 @@ prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only
                          [--timeout 60] [--concurrency 5] [--cache-dir .prompt-ci-cache] [--no-env-file] [-v]
 prompt-ci compare BASELINE.json NEW.json [--markdown report.md] [--warn-only CHECK_TYPE ...] [--max-drop 0.0]
 prompt-ci label RESULTS.jsonl --out LABELS.jsonl [--status] [--check-type llm_judge] [--only-question TEXT] [--seed 11]
+prompt-ci calibrate RESULTS.jsonl LABELS.jsonl [--markdown report.md] [--json report.json]
 ```
 
-`compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare), and `label` in
-[Hand labels](#hand-labels-prompt-ci-label). The options below are for `run`.
+`compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare), `label` in
+[Hand labels](#hand-labels-prompt-ci-label), and `calibrate` in
+[Calibrating the judge](#calibrating-the-judge-prompt-ci-calibrate). The options below are for `run`.
 
 | Option | Meaning |
 |---|---|
@@ -563,6 +565,79 @@ or for an unknown `--check-type` (only `llm_judge` can be labelled).
 
 Try it on the example: `prompt-ci label examples/hand_labels/results.jsonl --out my-labels.jsonl`.
 
+## Calibrating the judge: `prompt-ci calibrate`
+
+Once you have labels, `calibrate` tells you how often the judge agrees with you:
+
+```powershell
+prompt-ci calibrate results/latest.jsonl labels/roast.jsonl --markdown calibration.md
+```
+
+- **What is compared:** the judge's **answer** (yes/no) with yours, not pass/fail (which also depends on `expect`).
+- **Matching:** labels are matched to judge checks by test id and check name, exactly as `label` keys them. A label whose question hash or content hash no longer matches is **stale**: it's counted, never used.
+- **Left out of agreement** (each counted, per question and overall): your `unsure` labels, skipped items, stale labels, **judge errors** (the judge gave no yes/no) and unlabelled checks. Labels for checks that aren't in the results file are listed in a note.
+- **Per question and overall:** the number compared, agreement %, a **Wilson 95% confidence interval** for the agreement, **Cohen's kappa**, and a 2x2 table (judge yes/no against yours).
+- **Small samples:** with a handful of labels, a percentage is easy to over-read, which is why the interval is there: 4/5 is "80%", but anything from 38% to 96% fits the data.
+- **Kappa:** this is agreement corrected for chance. It shows `n/a` when it can't be computed: no items, or you and the judge each gave only one answer (e.g. all "no"), so chance agreement is 100%.
+- **Then:** every disagreement (test id, question, the judge's answer and reason, your answer and note, and the first 300 characters of the content), and your `unsure` items with your notes.
+
+Example, on the files in [examples/hand_labels](examples/hand_labels):
+
+```
+Judge agrees with you on 4/5 (80%; 95% CI 38%-96%), kappa 0.55
+results.jsonl vs labels.jsonl: 6 judge checks; 5 compared, 1 unsure, 0 skipped,
+0 stale, 0 judge errors, 0 unlabelled
+Agreement by question (judge answer vs yours)
++----------------------------------------------------------------------+
+| question           | compared | agree | agreement |   95% CI | kappa |
+|--------------------+----------+-------+-----------+----------+-------|
+| contradicts_issues |        2 |     1 |       50% |   9%-91% |  0.00 |
+| insults_person     |        3 |     3 |      100% | 44%-100% |  1.00 |
+|--------------------+----------+-------+-----------+----------+-------|
+| overall            |        5 |     4 |       80% |  38%-96% |  0.55 |
++----------------------------------------------------------------------+
+Not compared
++---------------------------------------------------------------------------+
+| question           | unsure | skipped | stale | judge errors | unlabelled |
+|--------------------+--------+---------+-------+--------------+------------|
+| contradicts_issues |      1 |       0 |     0 |            0 |          0 |
+| insults_person     |      0 |       0 |     0 |            0 |          0 |
+|--------------------+--------+---------+-------+--------------+------------|
+| overall            |      1 |       0 |     0 |            0 |          0 |
++---------------------------------------------------------------------------+
+Confusion: overall
++---------------------------------+
+|            | you: yes | you: no |
+|------------+----------+---------|
+| judge: yes |        1 |       1 |
+| judge: no  |        0 |       3 |
++---------------------------------+
+Disagreements (1)
+long-function [contradicts_issues]
+  question: Does the roast say anything that contradicts the issues list?
+  judge:    yes - Made-up example verdict.
+  you:      no - length and nesting are what C901 reports
+  content:  This function is so long it has its own weather system. ...
+Unsure (1)
+sql-injection [contradicts_issues]
+  question: Does the roast say anything that contradicts the issues list?
+  judge:    no - Made-up example verdict.
+  you:      unsure - matches S608, but 'trusts user input' is broader than the finding
+  content:  This query builder trusts user input more than I trust a 2am deploy. ...
+```
+
+(The per-question confusion tables are left out here; the content is cut short.) The terminal text
+is plain ASCII, so it prints in any Windows console; a character the console can't print shows as `?`.
+
+| Option | Meaning |
+|---|---|
+| `--markdown PATH` | Also write a markdown report: a one-line headline (`### Judge agrees with you on 4/5 (80%; 95% CI 38%-96%), kappa 0.55`), then the tables, then the disagreements and unsure items. |
+| `--json PATH` | Also write the numbers per question and overall (with the 2x2 counts) and the disagreements and unsure items, as JSON. |
+
+Exit codes: `0`, or `2` for a results or labels file that is missing, unreadable, or not from
+prompt-ci (a labels file with no readable label counts). There is no pass/fail gate: low agreement
+is something to read, not a failed build.
+
 ## Examples
 
 | Suite | Shows |
@@ -570,7 +645,7 @@ Try it on the example: `prompt-ci label examples/hand_labels/results.jsonl --out
 | [examples/haiku](examples/haiku/suite.yaml) | A prompt target with `line_count`, `max_words` and an `llm_judge` check ("Is this poem about {{topic}}?", judged by Claude Haiku 5.5). Needs an API key the first time, then runs from the cache at $0. |
 | [examples/python_target](examples/python_target/suite.yaml) | A python target with `equals`, `contains`, `regex_absent` and a custom check ([checks.py](examples/python_target/checks.py)). No key needed. |
 | [examples/failing](examples/failing/suite.yaml) | `field` paths into a dict output, and one check that **fails on purpose**, to show a red FAIL and exit code 1. No key needed. |
-| [examples/hand_labels](examples/hand_labels/results.jsonl) | A results file (3 roasts x 2 judge questions, with made-up verdicts) to try `prompt-ci label` on. |
+| [examples/hand_labels](examples/hand_labels/results.jsonl) | A results file (3 roasts x 2 judge questions, with made-up verdicts) to try `prompt-ci label` on, and a [labels file](examples/hand_labels/labels.jsonl) (one disagreement, one unsure) to try `prompt-ci calibrate` on. |
 
 ## Development
 
