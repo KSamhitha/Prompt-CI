@@ -57,3 +57,16 @@
 - Gotcha: the legacy Windows console is cp1252, and Rich crashed printing "→" (CliRunner didn't catch it). Terminal text is now ASCII only, and a test guards it; the emoji stay in the markdown file.
 - Checked by hand: the python example's summary.json compared with itself exits 0 ("No regressions"); a copy with `hello` flipped to fail exits 1 and names it.
 - 177 tests pass.
+
+
+## Day 11, part A (Fri 27 Nov): hand labels
+- New `prompt-ci label RESULTS.jsonl --out LABELS.jsonl`: I answer the judge's questions myself, blind, so Day 12 can compare the judge with my labels. Keys: y/n/u (then an optional note), s skip, b back, q quit.
+- Problem: the results JSONL didn't hold the test's input, so an `include_input` check couldn't be shown as the judge saw it. Fix: every judge check record now has `judge_request` (rendered question, content, evidence, input). The display is built with `judge.message_parts`, which `build_user_message` now uses too (its output is unchanged; a test pins the exact string). The two can't drift.
+- Blind: the label tool never reads the verdict, only whether there is one. A test runs two results files that differ only in the judge's answer, reason and status, and checks that the screens are identical.
+- Grouped by question and shuffled within each group with `--seed 11`, so the order is the same every run and doesn't depend on the order of lines in the file. New optional `name` on llm_judge checks (e.g. `insults_person`) names the group; without it, the question is shortened.
+- Each answer is appended and fsynced at once; a line cut off by a crash is ignored, and the next write starts on a fresh line. Re-running resumes; earlier skips come back at the end. A label is stale (reported, asked again) when its question hash or content hash no longer matches.
+- `--status`: labelled / unsure / skipped / stale / left / total per question, plus notes for labels not in the file and for old results files without `judge_request` (re-run from the cache, $0).
+- Windows: no Rich in the label UI, and output goes through encode-with-replace, so an emoji in a roast shows as `?` on cp1252 instead of crashing (checked by hand with PYTHONIOENCODING=cp1252). Keys come from msvcrt.getwch; Typer 0.29 vendors click privately, so there is no click.getchar to borrow.
+- Found while labelling the example by hand: PowerShell sends a BOM when piping input, which showed the key help three times. Enter, space and the BOM are now ignored at the prompt.
+- examples/hand_labels/results.jsonl: 3 roasts x 2 questions, written by the real runner with a fake judge.
+- 209 tests pass.

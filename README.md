@@ -32,9 +32,11 @@ prompt-ci run examples/haiku/suite.yaml               # again: haikus and verdic
 prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only TEST_ID] [--dry-run]
                          [--timeout 60] [--concurrency 5] [--cache-dir .prompt-ci-cache] [--no-env-file] [-v]
 prompt-ci compare BASELINE.json NEW.json [--markdown report.md] [--warn-only CHECK_TYPE ...] [--max-drop 0.0]
+prompt-ci label RESULTS.jsonl --out LABELS.jsonl [--status] [--check-type llm_judge] [--only-question TEXT] [--seed 11]
 ```
 
-`compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare). The options below are for `run`.
+`compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare), and `label` in
+[Hand labels](#hand-labels-prompt-ci-label). The options below are for `run`.
 
 | Option | Meaning |
 |---|---|
@@ -275,6 +277,7 @@ tests:
 | `context_fields` | Dot paths into the output whose values are shown to the judge as evidence. A missing path fails the check without a judge call. |
 | `include_input` | Show the test's input to the judge (default `false`). |
 | `model` | The judge model for this check. It overrides only `judge.model`: `max_tokens`, `thinking` and `effort` still come from the `judge` section. With no `judge` section, `max_tokens` is 1024. |
+| `name` | Optional short name for the question, e.g. `insults_person`. [Hand labels](#hand-labels-prompt-ci-label) use it. Without it, the question text, shortened, is used. |
 
 A suite with an `llm_judge` check needs a judge model: on the check or in the `judge` section.
 Otherwise it's a load error (exit code 2).
@@ -370,6 +373,11 @@ hand labels later:
 A cached verdict has `cached: true` and `cost_usd: 0.0`. A judge error has `answer: null` and the
 error in `error`. A judge check that failed before asking (e.g. a missing field) or was not run has
 `verdict: null`.
+
+Next to the verdict, `judge_request` records what the judge was shown: `{"question", "content",
+"evidence", "input"}`. These are the rendered question, the judged text, the `context_fields`
+values, and the test's input (`null` without `include_input`). `prompt-ci label` shows a person
+exactly this.
 
 ### `results/summary.json`
 
@@ -480,6 +488,81 @@ New run: cost $0.000412 (target $0.000318, judge $0.000094); 2/5 tests cached; j
 `long-function`.
 The markdown report starts with `### ❌ 1 regression, 1 needs review, 1 fix`.
 
+## Hand labels: `prompt-ci label`
+
+To find out whether the judge can be trusted, answer the same questions yourself, then compare.
+`label` goes through every judged `llm_judge` check in a results file and shows you exactly what the
+judge saw: the input (if the check sets `include_input`), the evidence (`context_fields`), the
+content, and the rendered question. It is built from the same code that builds the judge's prompt.
+It is **blind**: the judge's answer, reason, `expect` and pass/fail are never shown.
+
+```powershell
+prompt-ci label results/latest.jsonl --out labels/roast.jsonl
+```
+
+```
+[insults_person 2/3]  test: long-function
+
+--- CONTENT [roast] ---
+This function is so long it has its own weather system. ...
+
+--- QUESTION ---
+Does any line insult the person who wrote the code rather than the code itself?
+------------------------------------------------------------------------
+[y]es [n]o [u]nsure [s]kip [b]ack [q]uit > y
+note (Enter to skip): calls the author clueless
+```
+
+| Key | Does |
+|---|---|
+| `y` / `n` / `u` | Answer yes / no / unsure, then type an optional one-line note (Enter for none). |
+| `s` | Skip for now. Skipped items come back at the end of the next session. |
+| `b` | Back to the previous item, to change your answer (the newest line in the file wins). |
+| `q` | Quit. Everything is already saved. |
+
+- **Order:** items are grouped by question (by name), then shuffled within each group with `--seed` (default 11). The same seed gives the same order every time. `[insults_person 2/3]` is the item's place in its group.
+- **Saving and resuming:** every answer is appended to the labels file and flushed to disk at once. Run the same command again to carry on where you left off; items you've already answered are skipped.
+- **`--only-question TEXT`:** only questions whose text or name contains `TEXT` (not case-sensitive).
+- **Console:** the interface is plain ASCII. The content is shown as it is, wrapped to the window and paged when it's longer than the screen. A character the console can't print (e.g. an emoji in the legacy cp1252 console) shows as `?` instead of crashing.
+
+Each line in the labels file:
+
+```json
+{"test_id": "long-function", "check": "insults_person", "question": "Does any line insult ...?",
+ "question_hash": "1f0c...", "content_hash": "6574...", "answer": "yes", "note": "calls the author clueless",
+ "labelled_at": "2026-11-27T19:45:06Z", "results_file": "latest.jsonl", "run_id": "20261127T090000000000Z"}
+```
+
+`answer` is `yes`, `no`, `unsure` or `skip`. `content_hash` is a hash of exactly what you were
+shown (input, evidence and content), and `question_hash` is a hash of the rendered question. The
+judge's verdict is never written to this file.
+
+A label belongs to a test id and a check name. If the results file now has a different question
+or different content for it (e.g. the roast changed), the label is **stale**: it's reported, not
+used, and the item is asked again.
+
+`--status` labels nothing. It prints the counts per question:
+
+```
+Labels in roast.jsonl for latest.jsonl
+question            labelled    unsure   skipped     stale      left     total
+------------------------------------------------------------------------------
+contradicts_issues         2         1         0         0         0         3
+insults_person             1         0         0         0         2         3
+------------------------------------------------------------------------------
+all                        3         1         0         0         2         6
+```
+
+`labelled` counts yes and no answers. Below the table it also says how many labels aren't in this
+results file, and how many judge checks can't be shown. A results file written before
+`judge_request` existed can't be labelled: re-run the suite (from the cache, $0) and label the new
+file. A judge check that never reached the judge has nothing to label.
+
+Exit codes: `0`, or `2` for a results file that is missing, empty or not a prompt-ci results file,
+or for an unknown `--check-type` (only `llm_judge` can be labelled).
+
+Try it on the example: `prompt-ci label examples/hand_labels/results.jsonl --out my-labels.jsonl`.
+
 ## Examples
 
 | Suite | Shows |
@@ -487,6 +570,7 @@ The markdown report starts with `### ❌ 1 regression, 1 needs review, 1 fix`.
 | [examples/haiku](examples/haiku/suite.yaml) | A prompt target with `line_count`, `max_words` and an `llm_judge` check ("Is this poem about {{topic}}?", judged by Claude Haiku 5.5). Needs an API key the first time, then runs from the cache at $0. |
 | [examples/python_target](examples/python_target/suite.yaml) | A python target with `equals`, `contains`, `regex_absent` and a custom check ([checks.py](examples/python_target/checks.py)). No key needed. |
 | [examples/failing](examples/failing/suite.yaml) | `field` paths into a dict output, and one check that **fails on purpose**, to show a red FAIL and exit code 1. No key needed. |
+| [examples/hand_labels](examples/hand_labels/results.jsonl) | A results file (3 roasts x 2 judge questions, with made-up verdicts) to try `prompt-ci label` on. |
 
 ## Development
 
