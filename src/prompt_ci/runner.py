@@ -233,6 +233,13 @@ def verdict_record(question: str, v: Verdict, cached: bool) -> dict[str, Any]:
             "latency_ms": v.latency_ms, "cached": cached, "error": v.error}
 
 
+def judge_request_record(req: JudgeRequest) -> dict[str, Any]:
+    """What the judge was shown (the rendered question, the judged content, the evidence and the
+    input, or None without include_input), so `prompt-ci label` can show a person exactly the same."""
+    return {"question": req.question, "content": req.content, "evidence": req.context.evidence,
+            "input": req.context.input}
+
+
 class _Runner:
     def __init__(self, suite: Suite, cache: Cache, *, use_cache: bool, max_cost: float, timeout: float,
                  concurrency: int, prompt_caller: PromptCaller | None,
@@ -390,10 +397,11 @@ class _Runner:
                 })
 
         record = verdict_record(req.question, verdict, cached)
+        seen = judge_request_record(req)
         if not verdict.ok:
-            return make_record(spec, ERROR, f"judge error: {verdict.error}", verdict=record)
+            return make_record(spec, ERROR, f"judge error: {verdict.error}", verdict=record, judge_request=seen)
         result = check.decide(verdict)
-        return make_record(spec, PASS if result.passed else FAIL, result.detail, verdict=record)
+        return make_record(spec, PASS if result.passed else FAIL, result.detail, verdict=record, judge_request=seen)
 
     async def _run_one(self, case: Case) -> Result:
         start = time.perf_counter()

@@ -123,6 +123,30 @@ def test_field_context_fields_and_include_input_reach_the_judge(make_suite, cach
     assert call.context.input == "x = eval(input())"
 
 
+def test_jsonl_records_exactly_what_the_judge_was_shown(make_suite, cache):
+    extra = "        context_fields: [issues]\n        include_input: true\n        name: mentions_problem"
+    suite = make_suite(PYTHON_SUITE.format(extra=extra), **{"pipe.py": PIPE})
+    spy = JudgeSpy()
+    report = run(suite, cache, spy)
+    (call,) = spy.calls
+    (check,) = report.results[0].checks
+    assert check["params"]["name"] == "mentions_problem"
+    assert check["judge_request"] == {"question": call.question, "content": call.content,
+                                      "evidence": call.context.evidence, "input": call.context.input}
+    again = run(suite, cache, spy)  # a cached verdict records it too
+    assert again.results[0].checks[0]["verdict"]["cached"] is True
+    assert again.results[0].checks[0]["judge_request"] == check["judge_request"]
+
+
+def test_user_message_format_is_unchanged():
+    from prompt_ci.judge import build_user_message
+
+    ctx = JudgeContext({"issues": [1], "note": "n"}, "code")
+    assert build_user_message("Q?", "C </content> x", ctx) == (
+        "<input>\ncode\n</input>\n\n<evidence field=\"issues\">\n[1]\n</evidence>\n\n"
+        "<evidence field=\"note\">\nn\n</evidence>\n\n<content>\nC <\\/content> x\n</content>\n\n<question>Q?</question>")
+
+
 def test_input_is_not_shown_unless_include_input(make_suite, cache):
     suite = make_suite(PYTHON_SUITE.format(extra=""), **{"pipe.py": PIPE})
     spy = JudgeSpy()

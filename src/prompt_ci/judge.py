@@ -91,17 +91,39 @@ def _fence(tag: str, text: str, attrs: str = "") -> str:
     return f"<{tag}{attrs}>\n{safe}\n</{tag}>"
 
 
-def build_user_message(question: str, content: str, context: JudgeContext) -> str:
-    """Data first, the question last."""
+@dataclass(frozen=True)
+class MessagePart:
+    """One block of what the judge sees: tag is "input", "evidence", "content" or "question";
+    field is the evidence's dot path (empty otherwise)."""
+
+    tag: str
+    text: str
+    field: str = ""
+
+
+def message_parts(question: str, content: str, context: JudgeContext) -> list[MessagePart]:
+    """Exactly what the judge is shown, in order: data first, the question last. The judge's prompt
+    and the hand-labelling tool (prompt_ci.label) are both built from this, so they can't drift."""
     parts = []
     if context.input is not None:
-        parts.append(_fence("input", context.input))
+        parts.append(MessagePart("input", context.input))
     for path, value in context.evidence.items():
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-        parts.append(_fence("evidence", text, f' field="{path}"'))
-    parts.append(_fence("content", content))
-    parts.append(f"<question>{question}</question>")
-    return "\n\n".join(parts)
+        parts.append(MessagePart("evidence", text, path))
+    parts.append(MessagePart("content", content))
+    parts.append(MessagePart("question", question))
+    return parts
+
+
+def build_user_message(question: str, content: str, context: JudgeContext) -> str:
+    """The judge's user message: each data part fenced in its tag, then the question."""
+    out = []
+    for p in message_parts(question, content, context):
+        if p.tag == "question":
+            out.append(f"<question>{p.text}</question>")
+        else:
+            out.append(_fence(p.tag, p.text, f' field="{p.field}"' if p.field else ""))
+    return "\n\n".join(out)
 
 
 def parse_verdict(response: Any, settings: JudgeSettings) -> Verdict:

@@ -536,6 +536,8 @@ class _JudgeParams(CheckParams):
     context_fields: list[str] = Field(default_factory=list, description="Dot paths shown to the judge as evidence.")
     include_input: bool = False
     model: str | None = Field(default=None, min_length=1, description="Overrides judge.model for this check.")
+    name: str | None = Field(default=None, min_length=1, max_length=60,
+                             description="A short name for the question, e.g. insults_person (used by `prompt-ci label`).")
 
     @field_validator("expect", mode="before")
     @classmethod
