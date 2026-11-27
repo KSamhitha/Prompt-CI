@@ -41,22 +41,28 @@ def run(
     concurrency: Annotated[int, typer.Option("--concurrency", min=1, help="Calls in flight at once.")] = DEFAULT_CONCURRENCY,
     cache_dir: Annotated[Path, typer.Option("--cache-dir", help="Cache folder.")] = DEFAULT_CACHE_DIR,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Log every call.")] = False,
+    no_env_file: Annotated[bool, typer.Option("--no-env-file", help="Skip the suite's env_file entries (e.g. in CI, where the key is a secret in the environment).")] = False,
 ) -> None:
     """Run a suite."""
     console = Console()
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(name)s %(message)s")
 
     try:
-        suite = load_suite(suite_path)  # reads no environment variables and creates no client
+        # Reads no environment variables and creates no client.
+        suite = load_suite(suite_path, check_env_files=not no_env_file)
     except SuiteError as e:
         console.print(f"[bold red]Invalid suite:[/bold red] {escape(str(e))}", highlight=False)
         raise typer.Exit(EXIT_INVALID)
 
     # Credentials, before any target, check or judge runs. Precedence: the real environment, then
     # the suite's env_file(s) in order, then .env in the current folder. Nothing is overridden, and
-    # only file and variable names are printed, never values.
-    for load in load_env_files([(f, suite.resolve(f).resolve()) for f in suite.env_files]):
-        console.print(f"[dim]{escape(format_env_line(load))}[/dim]", highlight=False)
+    # only file and variable names are printed, never values. --no-env-file skips the env_files
+    # (not loaded, and a missing one is not an error); the cwd .env is still loaded if it exists.
+    if no_env_file:
+        console.print("[dim]env: env_file skipped (--no-env-file)[/dim]", highlight=False)
+    else:
+        for load in load_env_files([(f, suite.resolve(f).resolve()) for f in suite.env_files]):
+            console.print(f"[dim]{escape(format_env_line(load))}[/dim]", highlight=False)
     load_dotenv(find_dotenv(usecwd=True), override=False)
 
     cache = Cache(cache_dir)

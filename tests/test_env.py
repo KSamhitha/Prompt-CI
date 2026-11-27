@@ -99,6 +99,37 @@ def test_blank_env_file_is_a_load_error(tmp_path):
         load_suite(project(tmp_path, env_file='""'))
 
 
+# --- --no-env-file ---------------------------------------------------------------------------------
+
+
+def test_no_env_file_skips_loading(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCI_TEST_C", "from-the-real-environment")  # as a CI secret would be
+    path = project(tmp_path)
+    for args in (["--dry-run", "--no-env-file"], ["--no-env-file"]):
+        res = invoke(tmp_path, path, *args)
+        assert res.exit_code == 0, res.output
+        assert "env: env_file skipped (--no-env-file)" in res.output
+        assert "env: loaded" not in res.output
+        assert "ANTHROPIC_API_KEY" not in os.environ  # the env_file was not read
+    assert os.environ["PCI_TEST_C"] == "from-the-real-environment"
+
+
+def test_no_env_file_skips_the_missing_file_error(tmp_path):
+    path = project(tmp_path, env_file="[../api/.env, ../nope/.env]")
+    assert invoke(tmp_path, path).exit_code == 2  # without the flag: a suite error
+    res = invoke(tmp_path, path, "--no-env-file")
+    assert res.exit_code == 0, res.output
+    assert "env: env_file skipped (--no-env-file)" in res.output and "file not found" not in res.output
+    assert load_suite(path, check_env_files=False).env_files == ["../api/.env", "../nope/.env"]
+
+
+def test_no_env_file_still_reads_the_cwd_dotenv(tmp_path):
+    (tmp_path / ".env").write_text("PCI_TEST_C=cwd-only\n", encoding="utf-8")  # tmp_path is the cwd
+    res = invoke(tmp_path, project(tmp_path), "--no-env-file")
+    assert res.exit_code == 0, res.output
+    assert os.environ["PCI_TEST_C"] == "cwd-only" and "ANTHROPIC_API_KEY" not in os.environ
+
+
 # --- precedence ------------------------------------------------------------------------------------
 
 

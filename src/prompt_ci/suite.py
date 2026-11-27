@@ -230,8 +230,9 @@ def _build_checks(specs: list[CheckSpec], where: str, env: CheckEnv, problems: l
                 problems.append(f"{label}: {msg}")
 
 
-def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
-    """Validate already-loaded YAML data. Raises SuiteError with every problem found."""
+def parse_suite(raw: Any, base_dir: Path, path: Path | None = None, check_env_files: bool = True) -> Suite:
+    """Validate already-loaded YAML data. Raises SuiteError with every problem found.
+    check_env_files=False (`--no-env-file`) skips the check that each env_file exists."""
     where = str(path) if path else "suite"
     if not isinstance(raw, dict):
         raise SuiteError(f"{where}: the top level must be a mapping with name, target and tests")
@@ -271,7 +272,7 @@ def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
         if not suite.resolve(f).is_file():
             problems.append(f"cache_files[{i}]: file not found: {suite.resolve(f)}")
     single = isinstance(suite.env_file, str)
-    for i, f in enumerate(suite.env_files):
+    for i, f in enumerate(suite.env_files if check_env_files else []):
         p = suite.resolve(f).resolve()
         if not p.is_file():
             problems.append(f"{'env_file' if single else f'env_file[{i}]'}: file not found: {p}")
@@ -290,7 +291,7 @@ def parse_suite(raw: Any, base_dir: Path, path: Path | None = None) -> Suite:
     return suite
 
 
-def load_suite(path: str | Path) -> Suite:
+def load_suite(path: str | Path, check_env_files: bool = True) -> Suite:
     path = Path(path).resolve()
     if not path.is_file():
         raise SuiteError(f"suite file not found: {path}")
@@ -298,4 +299,4 @@ def load_suite(path: str | Path) -> Suite:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
         raise SuiteError(f"{path}: not valid YAML: {e}") from None
-    return parse_suite(raw, path.parent, path)
+    return parse_suite(raw, path.parent, path, check_env_files=check_env_files)
