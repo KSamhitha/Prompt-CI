@@ -26,12 +26,15 @@ prompt-ci run examples/haiku/suite.yaml               # 3 haiku calls + 3 judge 
 prompt-ci run examples/haiku/suite.yaml               # again: haikus and verdicts all cached, $0
 ```
 
-## Command
+## Commands
 
 ```
 prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only TEST_ID] [--dry-run]
-                         [--timeout 60] [--concurrency 5] [--cache-dir .prompt-ci-cache] [-v]
+                         [--timeout 60] [--concurrency 5] [--cache-dir .prompt-ci-cache] [--no-env-file] [-v]
+prompt-ci compare BASELINE.json NEW.json [--markdown report.md] [--warn-only CHECK_TYPE ...] [--max-drop 0.0]
 ```
+
+`compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare). The options below are for `run`.
 
 | Option | Meaning |
 |---|---|
@@ -42,6 +45,7 @@ prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only
 | `--dry-run` | List the tests and the cache hits and misses, for targets and judge checks separately. Calls nothing, writes nothing. |
 | `--timeout S` | Per-call timeout in seconds (default 60), for target and judge calls. |
 | `--concurrency N` | Calls in flight at once (default 5), target and judge calls together. |
+| `--no-env-file` | Skip the suite's `env_file` entries: nothing is loaded from them, and a missing one is not an error. Prints `env: env_file skipped (--no-env-file)`. For CI, where the key is a secret in the real environment. A `.env` in the current folder is still read if there is one. |
 
 Exit codes:
 
@@ -114,6 +118,8 @@ env: loaded ../shared/.env (1 variable: LOG_LEVEL; already set, kept: ANTHROPIC_
 ```
 
 Values are never printed, logged or written to the JSONL or `summary.json`. `env_file` is not part of the cache key: it holds credentials, which don't change the answers.
+
+In CI, where the project's `.env` doesn't exist and the key comes from a secret, run with `--no-env-file`: the env_files are neither loaded nor required.
 
 ## Target types
 
@@ -381,7 +387,9 @@ Each run also overwrites `results/summary.json` with numbers that CI can compare
   },
   "tests": {
     "too-long": {"passed": false, "status": "ok", "cached": false, "checks_passed": 1,
-                 "checks_failed": 1, "checks_errored": 0, "checks_not_run": 0, "error": null}
+                 "checks_failed": 1, "checks_errored": 0, "checks_not_run": 0, "error": null,
+                 "checks": [{"type": "number_range", "name": "number_range min=1 [words]", "status": "pass"},
+                            {"type": "max_words", "name": "max_words n=5 [text]", "status": "fail"}]}
   },
   "tests_passed": 1,
   "tests_failed": 1,
@@ -398,7 +406,79 @@ Each run also overwrites `results/summary.json` with numbers that CI can compare
 `pass_rate` is `null` when no check ran. `passed` matches exit code 0. `failed` includes
 `errored`. `cost_usd` is the total: `target_cost_usd` plus `judge_cost_usd`. `judge_calls` counts
 judge calls made this run (including ones that came back as errors), and `judge_cached` counts
-verdicts served from the judge cache.
+verdicts served from the judge cache. Each test's `checks` lists its checks in order: the type, a
+short name (the same label the terminal shows, built from the suite's check params) and the status.
+It has no details or outputs, and never a value from the environment. `prompt-ci compare` uses it
+to name the check behind a regression. Files written before it existed have no `checks` and still
+load in `compare`.
+
+## Comparing runs: `prompt-ci compare`
+
+```powershell
+prompt-ci compare baseline/summary.json results/summary.json --warn-only llm_judge --markdown report.md
+```
+
+It compares two `summary.json` files test by test:
+
+| Category | Meaning | Fails the comparison? |
+|---|---|---|
+| **Regression** | Passed in the baseline, fails now. Shows the checks that now fail, or the call error. | yes |
+| **Needs review** | A regression where the call succeeded and every newly failing check is a `--warn-only` type. | no |
+| **Fix** | Failed in the baseline, passes now. | no |
+| **New** / **Removed** | In only one of the files. | no |
+| **Still failing** | Failed in both. Not a regression. | no |
+
+It also shows the overall pass rate and the pass rate per check type (baseline, new, change in
+percentage points), and the new run's cost (target and judge), cached tests and judge calls.
+
+| Option | Meaning |
+|---|---|
+| `--warn-only TYPE` | A check type whose new failures only need review (repeatable, or comma-separated). Useful for `llm_judge`, which is noisy. A call error or skip is never warn-only. |
+| `--max-drop F` | Fail if the overall pass rate drops by more than `F`, a fraction: `0.05` is 5 points. Default `0.0`, so any drop fails. Checks of `--warn-only` types are left out of this rate. New failing tests count too, because they lower the rate. |
+| `--markdown PATH` | Also write a markdown report for a PR comment: a one-line verdict (`✅ No regressions` / `❌ 2 regressions`), then the tables, with at most 20 rows per section ("…and N more not shown"). |
+
+Exit codes: `0` no regressions, `1` a regression or a pass-rate drop beyond `--max-drop`, `2` a
+file that is missing, isn't JSON or isn't a `summary.json`.
+
+If the new file has no per-check results (an older `summary.json`), a regression in it can't be
+shown to be warn-only, so it counts as a regression, and a note says why.
+
+Example terminal output (the terminal text is plain ASCII, so it prints in any Windows console):
+
+```
+1 regression, 1 needs review, 1 fix
+baseline 20261126T090000000000Z -> new 20261126T120000000000Z; 5 tests in the baseline, 5 now (4 in both: 1 still passing)
+Regressions (1)
++-----------------------------------------------+
+| test id       | newly failing                 |
+|---------------+-------------------------------|
+| long-function | max_words n=80 [roast] (fail) |
++-----------------------------------------------+
+Needs review (warn-only) (1)
++------------------------------------------------------------------------------+
+| test id       | newly failing                                                |
+|---------------+--------------------------------------------------------------|
+| sql-injection | llm_judge "Does the roast mention the SQL injection?" (fail) |
++------------------------------------------------------------------------------+
+...                     (Fixes: empty-file; New tests: prompt-injection; Removed tests: old-test)
+Pass rate
++--------------------------------------------------------+
+| check type            | baseline |    new |     change |
+|-----------------------+----------+--------+------------|
+| overall               |    87.5% |  77.8% |   -9.7 pts |
+|-----------------------+----------+--------+------------|
+| contains              |   100.0% | 100.0% |    0.0 pts |
+| json_valid            |    80.0% | 100.0% |  +20.0 pts |
+| llm_judge (warn-only) |   100.0% |  50.0% |  -50.0 pts |
+| max_words             |   100.0% |   0.0% | -100.0 pts |
++--------------------------------------------------------+
+Pass-rate gate (pass rate excluding llm_judge): 85.7% -> 85.7%, max drop 0.0 pts: OK
+New run: cost $0.000412 (target $0.000318, judge $0.000094); 2/5 tests cached; judge: 1 call, 1 cached
+```
+
+(The Fixes, New tests and Removed tests tables are left out here.) Exit code 1, because of
+`long-function`.
+The markdown report starts with `### ❌ 1 regression, 1 needs review, 1 fix`.
 
 ## Examples
 

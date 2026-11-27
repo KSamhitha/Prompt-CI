@@ -45,3 +45,15 @@
 - Only names are shown ("env: loaded ../api/.env (1 variable: ANTHROPIC_API_KEY)"), never values. Not part of the cache key. The credentials error now suggests env_file.
 - Also fixed: a suite error's header named the last test instead of the suite file.
 - New tests use fake sentinel values and check they never reach the output, JSONL or summary.json; one runs the real judge code with a fake client to show it gets a key that exists only in the env_file.
+
+
+## Day 10, part A (Thu 26 Nov): compare and --no-env-file, for the GitHub Action
+- `run --no-env-file`: skips the suite's env_files (no load, no missing-file error) and prints "env: env_file skipped (--no-env-file)". In CI the key is a secret in the real environment and the project's .env doesn't exist.
+- summary.json tests now list their checks (type, short name, status), so compare can say which check caused a regression. No details or env values; all old fields kept.
+- New `prompt-ci compare BASELINE NEW`: regressions, needs review, fixes, new, removed and still-failing tests; pass rate overall and per check type (old, new, change); cost (target and judge) and cache counts for the new run. Exit 0 / 1 / 2.
+- `--warn-only llm_judge`: a test whose only new failures are judge checks goes under "Needs review" and doesn't fail CI, because the judge is noisy. A call error or skip is never warn-only.
+- `--max-drop` gates the overall pass rate with warn-only types left out (default 0.0: any drop fails). Since a passing baseline test had every check passing, "newly failing checks" is just its non-passing checks now: no need to match checks between runs, and an old-format baseline works.
+- `--markdown` writes a PR-comment report: a one-line verdict, then tables capped at 20 rows per section.
+- Gotcha: the legacy Windows console is cp1252, and Rich crashed printing "→" (CliRunner didn't catch it). Terminal text is now ASCII only, and a test guards it; the emoji stay in the markdown file.
+- Checked by hand: the python example's summary.json compared with itself exits 0 ("No regressions"); a copy with `hello` flipped to fail exits 1 and names it.
+- 177 tests pass.
