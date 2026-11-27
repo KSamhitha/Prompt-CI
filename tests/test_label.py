@@ -159,7 +159,7 @@ def test_progress_shows_position_in_the_question_group(tmp_path, results):
 def test_quit_saves_and_rerun_resumes_where_i_left_off(tmp_path, results):
     out = tmp_path / "labels.jsonl"
     first = session(results, out, keys="yn" + "q")
-    assert "Saved. 2 labelled this session" in first.text
+    assert "Saved (2 answers this session)" in first.text
     order = [i.key for i in load_items(results).items]
     assert [(r["test_id"], r["check"]) for r in label_lines(out)] == order[:2]
 
@@ -341,12 +341,14 @@ def test_long_content_is_wrapped_and_paged(tmp_path):
     fake = session(results, tmp_path / "l.jsonl", keys=" " * 40 + "y", width=60, height=12)
     text = fake.text
     assert text.count("-- more: press any key --") > 3
-    assert text.index("second paragraph") < text.index("Keys:")  # the prompt comes after the last page
+    assert text.index("second paragraph") < text.index("[y]es [n]o")  # the prompt comes after the last page
+    assert "Keys:" not in text  # leftover spaces at the prompt are ignored quietly
     content = [l for l in text.replace("-- more: press any key --", "\n").splitlines() if "word" in l]
     assert content and all(len(line) <= 60 for line in content)
     assert "word0 " in text and "word399" in text and "second paragraph" in text
     assert " ".join(text.split()).count("word200") == 1  # shown once, in full
     assert wrap("a\n\nb", 10) == ["a", "", "b"]
+    assert wrap("    indented code line here", 12) == ["    indented", "code line", "here"]
 
 
 def test_labels_a_real_run_with_include_input(tmp_path, make_suite, cache):

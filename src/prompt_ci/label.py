@@ -326,8 +326,9 @@ def wrap(text: str, width: int) -> list[str]:
         if len(line) <= width:
             out.append(line)
         else:
-            out += textwrap.wrap(line, width, replace_whitespace=False, drop_whitespace=False,
-                                 break_long_words=True, break_on_hyphens=False) or [""]
+            # drop_whitespace trims at the wrap points only; the line's own indentation is kept.
+            out += textwrap.wrap(line, width, replace_whitespace=False, break_long_words=True,
+                                 break_on_hyphens=False) or [""]
     return out
 
 
@@ -423,6 +424,8 @@ class Session:
                 while True:
                     self.io.write(PROMPT)
                     k = self.key()
+                    while k.isspace() or k in ("", "﻿"):  # Enter, space, arrow keys, a piped BOM
+                        k = self.key()
                     self.say(k if k.isprintable() else "")
                     if k == "q":
                         raise Quit
@@ -450,10 +453,10 @@ class Session:
                     self.say("Keys: y yes, n no, u unsure, s skip, b back, q quit.")
             self.say()
             done = sum(self.labels.state(i) in (LABELLED, UNSURE) for i in self.loaded.items)
-            self.say(f"Done: {done}/{total} labelled ({self.answered} this session).")
+            self.say(f"Done: {done}/{total} labelled ({_n(self.answered, 'answer')} this session).")
             still_skipped = sum(self.labels.state(i) == SKIPPED for i in self.loaded.items)
             if still_skipped:
                 self.say(f"{still_skipped} skipped; run the same command again to label them.")
         except Quit:
             self.say()
-            self.say(f"Saved. {self.answered} labelled this session. Run the same command again to resume.")
+            self.say(f"Saved ({_n(self.answered, 'answer')} this session). Run the same command again to resume.")
