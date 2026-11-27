@@ -12,6 +12,7 @@ from rich.markup import escape
 from prompt_ci.cache import DEFAULT_CACHE_DIR, Cache
 from prompt_ci.compare import CompareError, compare, load_summary, markdown_report, print_comparison
 from prompt_ci.env import format_env_line, load_env_files
+from prompt_ci.label import DEFAULT_SEED, LabelError, Labels, Session, console_io, format_status, load_items
 from prompt_ci.output import print_plan, print_summary, write_results, write_summary
 from prompt_ci.runner import DEFAULT_CONCURRENCY, DEFAULT_MAX_COST, DEFAULT_TIMEOUT_S, UnknownTestError, plan, run_suite
 from prompt_ci.suite import SuiteError, load_suite
@@ -107,3 +108,30 @@ def compare_cmd(
         markdown.write_text(markdown_report(cmp), encoding="utf-8")
         console.print(f"[dim]Markdown report: {escape(str(markdown))}[/dim]", highlight=False)
     raise typer.Exit(EXIT_FAILED if cmp.failed else EXIT_OK)
+
+
+@app.command("label")
+def label_cmd(
+    results: Annotated[Path, typer.Argument(metavar="RESULTS.jsonl", help="A results file from prompt-ci run.")],
+    out: Annotated[Path, typer.Option("--out", help="Labels file (JSONL); appended to, and read to resume.")],
+    check_type: Annotated[str, typer.Option("--check-type", help="Which checks to label.")] = "llm_judge",
+    only_question: Annotated[str | None, typer.Option("--only-question", help="Only questions whose text or name contains this (case-insensitive).")] = None,
+    seed: Annotated[int, typer.Option("--seed", help="Shuffle seed: the same seed gives the same order.")] = DEFAULT_SEED,
+    status: Annotated[bool, typer.Option("--status", help="Show the counts per question; label nothing.")] = False,
+) -> None:
+    """Label judge checks by hand, blind (the judge's answer is never shown). Resumes where you left off."""
+    io = console_io()
+    try:
+        loaded = load_items(results, check_type=check_type, only_question=only_question, seed=seed)
+        labels = Labels.read(out)
+    except LabelError as e:
+        io.write(f"Error: {e}\n")
+        raise typer.Exit(EXIT_INVALID)
+    if status:
+        io.write("\n".join(format_status(loaded, labels, results)) + "\n")
+        raise typer.Exit(EXIT_OK)
+    if not loaded.items:
+        io.write(f"Nothing to label in {results.name}" + (f" matching {only_question!r}" if only_question else "") + ".\n")
+        raise typer.Exit(EXIT_OK)
+    Session(loaded, labels, results, io).run()
+    raise typer.Exit(EXIT_OK)
