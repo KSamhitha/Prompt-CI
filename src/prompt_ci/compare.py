@@ -228,7 +228,7 @@ def _pts(change: float | None) -> str:
     if change is None:
         return "n/a"
     pts = change * 100
-    return "±0.0 pts" if abs(pts) < 0.05 else f"{pts:+.1f} pts"
+    return "0.0 pts" if abs(pts) < 0.05 else f"{pts:+.1f} pts"
 
 
 def _plural(n: int, word: str, plural: str | None = None) -> str:
@@ -240,7 +240,7 @@ def verdict(cmp: Comparison) -> tuple[bool, str]:
     parts = []
     if cmp.regressions:
         parts.append(_plural(len(cmp.regressions), "regression"))
-    if cmp.drop_exceeded:
+    elif cmp.drop_exceeded:  # a regression drops the rate too; say so only when it's the sole reason
         parts.append(f"pass rate dropped {cmp.gate_drop * 100:.1f} pts (max {cmp.max_drop * 100:.1f})")
     if not parts:
         parts.append("No regressions")
@@ -251,12 +251,12 @@ def verdict(cmp: Comparison) -> tuple[bool, str]:
     return not cmp.failed, ", ".join(parts)
 
 
-def _gate_text(cmp: Comparison) -> str:
+def _gate_text(cmp: Comparison, arrow: str = "->") -> str:
     scope = f"pass rate excluding {', '.join(cmp.warn_only)}" if cmp.warn_only else "overall pass rate"
     if cmp.gate_drop is None:
         return f"Pass-rate gate ({scope}): not applied (no checks ran in one of the runs)"
     result = "FAIL" if cmp.drop_exceeded else "OK"
-    return (f"Pass-rate gate ({scope}): {_pct(cmp.gate_old)} → {_pct(cmp.gate_new)}, "
+    return (f"Pass-rate gate ({scope}): {_pct(cmp.gate_old)} {arrow} {_pct(cmp.gate_new)}, "
             f"max drop {cmp.max_drop * 100:.1f} pts: {result}")
 
 
@@ -269,8 +269,8 @@ def _cost_text(s: Summary) -> str:
         cost += f" (target {usd(s.target_cost_usd)}, judge {usd(s.judge_cost_usd)})"
     cached = sum(t.cached for t in s.tests.values())
     text = f"{cost}; {cached}/{len(s.tests)} tests cached"
-    if s.judge_calls is not None:
-        text += f"; judge: {s.judge_calls} calls, {s.judge_cached or 0} cached"
+    if s.judge_calls or s.judge_cached or "llm_judge" in s.by_check_type:
+        text += f"; judge: {_plural(s.judge_calls or 0, 'call')}, {s.judge_cached or 0} cached"
     return text
 
 
@@ -283,7 +283,7 @@ def _counts_text(cmp: Comparison) -> str:
 def print_comparison(cmp: Comparison, console: Console) -> None:
     ok, text = verdict(cmp)
     console.print(f"[bold {'green' if ok else 'red'}]{escape(text)}[/]", highlight=False)
-    console.print(f"[dim]baseline {escape(cmp.baseline.run_id or '?')} → new {escape(cmp.new.run_id or '?')}; "
+    console.print(f"[dim]baseline {escape(cmp.baseline.run_id or '?')} -> new {escape(cmp.new.run_id or '?')}; "
                   f"{escape(_counts_text(cmp))}[/dim]", highlight=False)
     for note in cmp.notes:
         console.print(f"[yellow]Note:[/yellow] {escape(note)}", highlight=False)
@@ -344,5 +344,5 @@ def markdown_report(cmp: Comparison, max_rows: int = MAX_MARKDOWN_ROWS) -> str:
         lines.append(f"| {name} | {_pct(r.old)} | {_pct(r.new)} | {_pts(r.change)} |")
     if len(types) > max_rows:
         lines += ["", f"_…and {len(types) - max_rows} more check types not shown._"]
-    lines += ["", _md(_gate_text(cmp)), "", f"**New run:** {_md(_cost_text(cmp.new))}", ""]
+    lines += ["", _md(_gate_text(cmp, arrow="→")), "", f"**New run:** {_md(_cost_text(cmp.new))}", ""]
     return "\n".join(lines)

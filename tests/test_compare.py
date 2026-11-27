@@ -192,6 +192,9 @@ def test_exit_1_names_the_regression(tmp_path):
     for word in ("Fixes", "New tests", "Removed tests", "Still failing", "gets-fixed", "brand-new",
                  "goes-away", "still-broken"):
         assert word in res.output
+    # The legacy Windows console is cp1252: our terminal text must print there (Rich draws its own
+    # table borders), so no arrows or emoji.
+    assert not any(ch in res.output for ch in "→±✅❌⚠🆕➖")
 
 
 @pytest.mark.parametrize("content, message", [
@@ -272,7 +275,7 @@ def test_markdown_report(tmp_path):
     assert "#### ❌ Regressions (1)" in md and "| breaks | max_words n=3 (fail) |" in md
     for title in ("✅ Fixes (1)", "🆕 New tests (1)", "➖ Removed tests (1)", "Still failing (1)"):
         assert f"#### {title}" in md
-    assert "| **overall** | 71.4% | 71.4% | ±0.0 pts |" in md
+    assert "| **overall** | 71.4% | 71.4% | 0.0 pts |" in md
     assert "| contains | 60.0% | 80.0% | +20.0 pts |" in md
     assert "| max_words | 100.0% | 0.0% | -100.0 pts |" in md
     assert "**New run:** cost $0.000300 (target $0.000100, judge $0.000200); 0/5 tests cached; judge: 2 calls, 1 cached" in md
@@ -287,7 +290,8 @@ def test_markdown_lists_at_most_20_rows_per_section_and_escapes_cells():
     base = {f"t{i:02}": entry(check("contains")) for i in range(25)}
     new = {k: entry(check("contains", "fail", name="contains \"a|b\" <x>")) for k in base}
     md = markdown_report(compare(S(base), S(new)))
-    assert md.splitlines()[0] == "### ❌ 25 regressions, pass rate dropped 100.0 pts (max 0.0)"
+    assert md.splitlines()[0] == "### ❌ 25 regressions"
+    assert "Pass-rate gate (overall pass rate): 100.0% → 0.0%, max drop 0.0 pts: FAIL" in md
     assert md.count("| t") == 20 and "| t19 |" in md and "| t20 |" not in md
     assert "_…and 5 more not shown._" in md
     assert 'contains "a\\|b" &lt;x&gt; (fail)' in md
