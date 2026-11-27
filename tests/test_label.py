@@ -351,6 +351,13 @@ def test_long_content_is_wrapped_and_paged(tmp_path):
     assert wrap("    indented code line here", 12) == ["    indented", "code line", "here"]
 
 
+def test_the_example_results_file_loads():
+    path = Path(__file__).resolve().parent.parent / "examples" / "hand_labels" / "results.jsonl"
+    loaded = load_items(path)
+    assert len(loaded.items) == 6 and {i.check for i in loaded.items} == {"insults_person", "contradicts_issues"}
+    assert loaded.no_request == loaded.not_asked == 0
+
+
 def test_labels_a_real_run_with_include_input(tmp_path, make_suite, cache):
     """End to end: the runner's JSONL is what the label tool reads."""
     from test_judge import PIPE, PYTHON_SUITE, JudgeSpy
