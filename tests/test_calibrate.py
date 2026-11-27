@@ -200,7 +200,8 @@ def test_markdown_report(tmp_path):
     md = markdown_report(calibrate(results, labels))
     first = md.splitlines()[0]
     assert first == "### Judge agrees with you on 1/2 (50%; 95% CI 9%-91%), kappa 0.00"
-    assert "#### Agreement by question" in md and "| **overall** | 2 | 1 | 50% |" in md
+    assert "#### Agreement by question" in md and "| **overall** | 2 | 1 | 50% |" in md and "| 95% CI |" in md
+    assert "#### Not compared" in md and "| **overall** | 1 | 0 | 0 | 0 | 0 |" in md
     assert "| **Judge: yes** | 0 | 1 |" in md and "| **Judge: no** | 0 | 1 |" in md
     assert "#### Disagreements (1)" in md and "only the code" in md and "judge reason" in md
     assert "#### Unsure (1)" in md and "borderline" in md
@@ -227,8 +228,8 @@ def test_cli_prints_tables_and_disagreements_and_writes_reports(tmp_path):
     assert res.exit_code == 0, res.output
     out = res.output
     assert "Judge agrees with you on 1/2 (50%; 95% CI 9%-91%), kappa 0.00" in out
-    for text in ("Agreement by question", "Confusion: overall", "judge: yes", "you: no", "Disagreements (1)",
-                 "only the code", "judge reason", "roast of a"):
+    for text in ("Agreement by question", "Not compared", "Confusion: overall", "judge: yes", "you: no",
+                 "Disagreements (1)", "a [insults]", "only the code", "judge reason", "roast of a"):
         assert text in out
     assert not any(ch in out for ch in "→±✅❌⚠")  # our own text is ASCII (cp1252 console)
     assert md.read_text(encoding="utf-8").startswith("### Judge agrees with you on 1/2")

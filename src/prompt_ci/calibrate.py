@@ -258,13 +258,20 @@ def counts_line(cal: Calibration) -> str:
             f"{s.unlabelled} unlabelled")
 
 
-AGREEMENT_COLUMNS = ("compared", "agree", "agreement", "95% CI", "kappa", "unsure", "skipped", "stale",
-                     "judge err", "unlabelled")
+AGREEMENT_COLUMNS = ("compared", "agree", "agreement", "95% CI", "kappa")
+LEFT_OUT_COLUMNS = ("unsure", "skipped", "stale", "judge errors", "unlabelled")
 
 
 def _agreement_cells(s: Stats) -> list[str]:
-    return [str(s.compared), str(s.agree), _pct(s.agreement), _ci(s.ci), _kappa(s.kappa), str(s.unsure),
-            str(s.skipped), str(s.stale), str(s.judge_errors), str(s.unlabelled)]
+    return [str(s.compared), str(s.agree), _pct(s.agreement), _ci(s.ci), _kappa(s.kappa)]
+
+
+def _left_out_cells(s: Stats) -> list[str]:
+    return [str(s.unsure), str(s.skipped), str(s.stale), str(s.judge_errors), str(s.unlabelled)]
+
+
+TABLES = (("Agreement by question (judge answer vs yours)", "Agreement by question", AGREEMENT_COLUMNS, _agreement_cells),
+          ("Not compared", "Not compared", LEFT_OUT_COLUMNS, _left_out_cells))
 
 
 def _rows(cal: Calibration) -> list[tuple[str, Stats]]:
@@ -282,15 +289,16 @@ def print_calibration(cal: Calibration, console: Console) -> None:
     for note in cal.notes():
         console.print(f"[yellow]Note:[/yellow] {safe(note)}", highlight=False)
 
-    table = Table(title="Agreement by question (judge answer vs yours)", title_justify="left")
-    table.add_column("question", overflow="fold")
-    for col in AGREEMENT_COLUMNS:
-        table.add_column(col, justify="right")
     rows = _rows(cal)
-    for i, (name, s) in enumerate(rows):
-        label = "[bold]overall[/bold]" if name == OVERALL else safe(name)
-        table.add_row(label, *_agreement_cells(s), end_section=i == len(rows) - 2)  # a line above overall
-    console.print(table)
+    for title, _, columns, cells in TABLES:
+        table = Table(title=title, title_justify="left")
+        table.add_column("question", overflow="fold", min_width=12)
+        for col in columns:
+            table.add_column(col, justify="right", no_wrap=True)
+        for i, (name, s) in enumerate(rows):
+            label = "[bold]overall[/bold]" if name == OVERALL else safe(name)
+            table.add_row(label, *cells(s), end_section=i == len(rows) - 2)  # a line above overall
+        console.print(table)
 
     for name, s in rows:
         if len(rows) == 2 and name != OVERALL:
@@ -308,7 +316,7 @@ def print_calibration(cal: Calibration, console: Console) -> None:
             continue
         console.print(f"[bold]{title} ({len(cases)})[/bold]", highlight=False)
         for c in cases:
-            console.print(f"[bold]{safe(c.test_id)}[/bold] [dim][{safe(c.check)}][/dim]", highlight=False)
+            console.print(f"[bold]{safe(c.test_id)}[/bold] [dim]{safe(f'[{c.check}]')}[/dim]", highlight=False)
             console.print(f"  question: {safe(c.question)}", highlight=False)
             console.print(f"  judge:    {safe(c.judge_answer or 'error')}" + (f" - {safe(c.judge_reason)}" if c.judge_reason else ""),
                           highlight=False)
@@ -319,14 +327,14 @@ def print_calibration(cal: Calibration, console: Console) -> None:
 def markdown_report(cal: Calibration) -> str:
     lines = [f"### {_md(headline(cal))}", "", _md(counts_line(cal)), ""]
     lines += [f"> **Note:** {_md(note)}" for note in cal.notes()] + ([""] if cal.notes() else [])
-    lines += ["#### Agreement by question", "",
-              "| Question | " + " | ".join(c.capitalize() for c in AGREEMENT_COLUMNS) + " |",
-              "|---|" + "---:|" * len(AGREEMENT_COLUMNS)]
-    for name, s in _rows(cal):
-        label = "**overall**" if name == OVERALL else _md(name)
-        lines.append(f"| {label} | " + " | ".join(_agreement_cells(s)) + " |")
-    lines.append("")
     rows = _rows(cal)
+    for _, title, columns, cells in TABLES:
+        lines += [f"#### {title}", "", "| Question | " + " | ".join(c[0].upper() + c[1:] for c in columns) + " |",
+                  "|---|" + "---:|" * len(columns)]
+        for name, s in rows:
+            label = "**overall**" if name == OVERALL else _md(name)
+            lines.append(f"| {label} | " + " | ".join(cells(s)) + " |")
+        lines.append("")
     for name, s in rows:
         if len(rows) == 2 and name != OVERALL:
             continue
