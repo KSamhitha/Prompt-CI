@@ -10,6 +10,8 @@ from rich.console import Console
 from rich.markup import escape
 
 from prompt_ci.cache import DEFAULT_CACHE_DIR, Cache
+from prompt_ci.calibrate import CalibrateError, calibrate, print_calibration, write_json
+from prompt_ci.calibrate import markdown_report as calibration_markdown
 from prompt_ci.compare import CompareError, compare, load_summary, markdown_report, print_comparison
 from prompt_ci.env import format_env_line, load_env_files
 from prompt_ci.label import DEFAULT_SEED, LabelError, Labels, Session, console_io, format_status, load_items
@@ -22,6 +24,7 @@ app = typer.Typer(add_completion=False, no_args_is_help=True, help="Unit tests f
 # Exit codes: 0 every check passed and no test errored or was skipped; 1 a check failed or a test
 # errored or was skipped; 2 invalid suite or arguments. For `compare`: 0 no regressions, 1 a
 # regression (or a pass-rate drop beyond --max-drop), 2 an invalid or unreadable summary.json.
+# `label` and `calibrate`: 0, or 2 for a bad or unreadable file (calibrate has no pass/fail gate).
 EXIT_OK, EXIT_FAILED, EXIT_INVALID = 0, 1, 2
 
 
@@ -134,4 +137,33 @@ def label_cmd(
         io.write(f"Nothing to label in {results.name}" + (f" matching {only_question!r}" if only_question else "") + ".\n")
         raise typer.Exit(EXIT_OK)
     Session(loaded, labels, results, io).run()
+    raise typer.Exit(EXIT_OK)
+
+
+@app.command("calibrate")
+def calibrate_cmd(
+    results: Annotated[Path, typer.Argument(metavar="RESULTS.jsonl", help="A results file from prompt-ci run.")],
+    labels: Annotated[Path, typer.Argument(metavar="LABELS.jsonl", help="Your labels, from prompt-ci label.")],
+    markdown: Annotated[Path | None, typer.Option("--markdown", help="Also write a markdown report.")] = None,
+    json_out: Annotated[Path | None, typer.Option("--json", help="Also write the numbers and cases as JSON.")] = None,
+) -> None:
+    """Compare the judge's answers with your hand labels: agreement, 95% CI, Cohen's kappa, disagreements."""
+    console = Console()
+    try:
+        cal = calibrate(results, labels)
+    except CalibrateError as e:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(e))}", highlight=False)
+        raise typer.Exit(EXIT_INVALID)
+    print_calibration(cal, console)
+    for path, write, what in ((markdown, lambda p: p.write_text(calibration_markdown(cal), encoding="utf-8"), "Markdown report"),
+                              (json_out, lambda p: write_json(cal, p), "JSON")):
+        if path is None:
+            continue
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write(path)
+        except OSError as e:
+            console.print(f"[bold red]Error:[/bold red] can't write {escape(str(path))}: {escape(str(e))}", highlight=False)
+            raise typer.Exit(EXIT_INVALID)
+        console.print(f"[dim]{what}: {escape(str(path))}[/dim]", highlight=False)
     raise typer.Exit(EXIT_OK)

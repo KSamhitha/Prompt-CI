@@ -205,3 +205,51 @@ def test_markdown_report(tmp_path):
     assert "#### Disagreements (1)" in md and "only the code" in md and "judge reason" in md
     assert "#### Unsure (1)" in md and "borderline" in md
     assert "roast \\| of &lt;a&gt;" in md  # content is escaped for markdown
+
+
+# --- CLI -------------------------------------------------------------------------------------------
+
+
+def invoke(*args):
+    from typer.testing import CliRunner
+
+    from prompt_ci.cli import app
+
+    return CliRunner().invoke(app, ["calibrate", *map(str, args)])
+
+
+def test_cli_prints_tables_and_disagreements_and_writes_reports(tmp_path):
+    rows = [row(t, judge_check("insults", f"roast of {t} \U0001f525", answer=a)) for t, a in (("a", "yes"), ("b", "no"))]
+    results = write_jsonl(tmp_path / "r.jsonl", rows)
+    labels = label(results, tmp_path / "l.jsonl", {("a", "insults"): ("no", "only the code"), ("b", "insults"): "no"})
+    md, js = tmp_path / "out" / "cal.md", tmp_path / "out" / "cal.json"
+    res = invoke(results, labels, "--markdown", md, "--json", js)
+    assert res.exit_code == 0, res.output
+    out = res.output
+    assert "Judge agrees with you on 1/2 (50%; 95% CI 9%-91%), kappa 0.00" in out
+    for text in ("Agreement by question", "Confusion: overall", "judge: yes", "you: no", "Disagreements (1)",
+                 "only the code", "judge reason", "roast of a"):
+        assert text in out
+    assert not any(ch in out for ch in "→±✅❌⚠")  # our own text is ASCII (cp1252 console)
+    assert md.read_text(encoding="utf-8").startswith("### Judge agrees with you on 1/2")
+    data = json.loads(js.read_text(encoding="utf-8"))
+    assert data["overall"]["compared"] == 2 and data["overall"]["kappa"] == 0.0
+    assert data["questions"]["insults"]["confusion"]["judge_yes_me_no"] == 1
+    assert data["disagreements"][0]["note"] == "only the code"
+
+
+def test_cli_exit_2_for_bad_files(tmp_path):
+    results = write_jsonl(tmp_path / "r.jsonl", [row("t", judge_check("q", "c"))])
+    labels = label(results, tmp_path / "l.jsonl", {("t", "q"): "no"})
+    (tmp_path / "bad.jsonl").write_text("{not json\n", encoding="utf-8")
+    for args in ((tmp_path / "missing.jsonl", labels), (tmp_path / "bad.jsonl", labels),
+                 (results, tmp_path / "missing.jsonl"), (results, tmp_path / "bad.jsonl")):
+        res = invoke(*args)
+        assert res.exit_code == 2, res.output
+        assert "Error:" in res.output
+
+
+def test_cli_exit_0_even_when_the_judge_disagrees_everywhere(tmp_path):
+    results, answers = table_results(tmp_path, {"yn": 3})
+    res = invoke(results, label(results, tmp_path / "l.jsonl", answers))
+    assert res.exit_code == 0 and "Judge agrees with you on 0/3 (0%" in res.output
