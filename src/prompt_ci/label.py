@@ -80,21 +80,18 @@ class Loaded:
     no_request: int = 0  # judge checks from a results file written before judge_request existed
 
 
-def load_items(path: Path, *, check_type: str = "llm_judge", only_question: str | None = None,
-               seed: int = DEFAULT_SEED) -> Loaded:
-    """Every judged check in a results JSONL, grouped by question (groups in name order) and
-    shuffled within each group with `seed`, so the order is the same on every run."""
-    if check_type not in LABELABLE_TYPES:
-        raise LabelError(f"--check-type: {check_type!r} can't be labelled; labelable types: {', '.join(LABELABLE_TYPES)}")
+def read_judge_checks(path: Path, check_type: str = "llm_judge") -> list[tuple[dict[str, Any], str, dict[str, Any]]]:
+    """(result row, check name, check record) for every `check_type` check in a results JSONL, in
+    file order. The name is the check's `name`, or its question shortened; a second check with the
+    same name in one test gets " #2". `load_items` and `prompt-ci calibrate` both key on it."""
     if not path.is_file():
         raise LabelError(f"results file not found: {path}")
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as e:
         raise LabelError(f"can't read results file {path}: {e}") from None
-    loaded = Loaded([])
+    out = []
     rows = 0
-    needle = only_question.lower() if only_question else None
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -114,21 +111,35 @@ def load_items(path: Path, *, check_type: str = "llm_judge", only_question: str 
             names_seen[name] = names_seen.get(name, 0) + 1
             if names_seen[name] > 1:  # two checks with the same name in one test
                 name = f"{name} #{names_seen[name]}"
-            if not check.get("verdict"):
-                loaded.not_asked += 1
-                continue
-            req = check.get("judge_request")
-            if not isinstance(req, dict):
-                loaded.no_request += 1
-                continue
-            question = req.get("question", "")
-            if needle and needle not in question.lower() and needle not in name.lower():
-                continue
-            ctx = JudgeContext(dict(req.get("evidence") or {}), req.get("input"))
-            loaded.items.append(Item(row["test_id"], name, params.get("field"), question,
-                                     message_parts(question, req.get("content", ""), ctx), row.get("run_id")))
+            out.append((row, name, check))
     if rows == 0:
         raise LabelError(f"{path.name} has no results")
+    return out
+
+
+def load_items(path: Path, *, check_type: str = "llm_judge", only_question: str | None = None,
+               seed: int = DEFAULT_SEED) -> Loaded:
+    """Every judged check in a results JSONL, grouped by question (groups in name order) and
+    shuffled within each group with `seed`, so the order is the same on every run."""
+    if check_type not in LABELABLE_TYPES:
+        raise LabelError(f"--check-type: {check_type!r} can't be labelled; labelable types: {', '.join(LABELABLE_TYPES)}")
+    loaded = Loaded([])
+    needle = only_question.lower() if only_question else None
+    for row, name, check in read_judge_checks(path, check_type):
+        params = check.get("params") or {}
+        if not check.get("verdict"):
+            loaded.not_asked += 1
+            continue
+        req = check.get("judge_request")
+        if not isinstance(req, dict):
+            loaded.no_request += 1
+            continue
+        question = req.get("question", "")
+        if needle and needle not in question.lower() and needle not in name.lower():
+            continue
+        ctx = JudgeContext(dict(req.get("evidence") or {}), req.get("input"))
+        loaded.items.append(Item(row["test_id"], name, params.get("field"), question,
+                                 message_parts(question, req.get("content", ""), ctx), row.get("run_id")))
     loaded.items = order_items(loaded.items, seed)
     return loaded
 
