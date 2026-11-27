@@ -254,3 +254,12 @@ def test_cli_exit_0_even_when_the_judge_disagrees_everywhere(tmp_path):
     results, answers = table_results(tmp_path, {"yn": 3})
     res = invoke(results, label(results, tmp_path / "l.jsonl", answers))
     assert res.exit_code == 0 and "Judge agrees with you on 0/3 (0%" in res.output
+
+
+def test_the_example_labels_file_calibrates():
+    root = Path(__file__).parent.parent / "examples" / "hand_labels"
+    cal = calibrate(root / "results.jsonl", root / "labels.jsonl")
+    s = cal.overall
+    assert (s.total, s.compared, s.agree, s.unsure, s.stale) == (6, 5, 4, 1, 0) and not cal.orphans
+    assert s.kappa == pytest.approx(0.545, abs=1e-3)  # (0.8 - 0.56) / (1 - 0.56)
+    assert [d.test_id for d in cal.disagreements] == ["long-function"]
