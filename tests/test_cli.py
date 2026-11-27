@@ -159,7 +159,9 @@ def test_summary_json(tmp_path):
     assert summary["by_check_type"]["min_words"]["pass_rate"] == 1.0
     assert summary["tests"]["short"]["passed"] is True
     assert summary["tests"]["long"] == {"passed": False, "status": "ok", "cached": False, "checks_passed": 1,
-                                        "checks_failed": 1, "checks_errored": 0, "checks_not_run": 0, "error": None}
+                                        "checks_failed": 1, "checks_errored": 0, "checks_not_run": 0, "error": None,
+                                        "checks": [{"type": "min_words", "name": "min_words n=1", "status": "pass"},
+                                                   {"type": "max_words", "name": "max_words n=3 [text]", "status": "fail"}]}
     assert (summary["tests_passed"], summary["tests_failed"]) == (1, 1)
     assert summary["cost_usd"] == 0.0
     assert (summary["target_cost_usd"], summary["judge_cost_usd"]) == (0.0, 0.0)

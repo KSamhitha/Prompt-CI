@@ -44,7 +44,11 @@ def summary_dict(report: RunReport) -> dict[str, Any]:
                         "checks_passed": r.count_checks(PASS),
                         "checks_failed": r.count_checks(FAIL) + r.count_checks(ERROR),
                         "checks_errored": r.count_checks(ERROR),
-                        "checks_not_run": r.count_checks(NOT_RUN), "error": r.error}
+                        "checks_not_run": r.count_checks(NOT_RUN), "error": r.error,
+                        # Per check, for `prompt-ci compare`: the type, a short name built from the
+                        # suite's own params (never from env values) and the status. No details.
+                        "checks": [{"type": c["type"], "name": check_label(c), "status": c["status"]}
+                                   for c in r.checks]}
             for r in report.results
         },
         "tests_passed": sum(r.passed for r in report.results),

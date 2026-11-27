@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from prompt_ci.cache import DEFAULT_CACHE_DIR, Cache
+from prompt_ci.compare import CompareError, compare, load_summary, markdown_report, print_comparison
 from prompt_ci.env import format_env_line, load_env_files
 from prompt_ci.output import print_plan, print_summary, write_results, write_summary
 from prompt_ci.runner import DEFAULT_CONCURRENCY, DEFAULT_MAX_COST, DEFAULT_TIMEOUT_S, UnknownTestError, plan, run_suite
@@ -18,7 +19,8 @@ from prompt_ci.suite import SuiteError, load_suite
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Unit tests for LLM prompts and LLM-powered functions.")
 
 # Exit codes: 0 every check passed and no test errored or was skipped; 1 a check failed or a test
-# errored or was skipped; 2 invalid suite or arguments.
+# errored or was skipped; 2 invalid suite or arguments. For `compare`: 0 no regressions, 1 a
+# regression (or a pass-rate drop beyond --max-drop), 2 an invalid or unreadable summary.json.
 EXIT_OK, EXIT_FAILED, EXIT_INVALID = 0, 1, 2
 
 
@@ -74,3 +76,28 @@ def run(
     console.print(f"[dim]Results: {escape(str(path))} (and {escape(str(out / 'latest.jsonl'))}); "
                   f"summary: {escape(str(summary))}[/dim]")
     raise typer.Exit(EXIT_OK if report.all_passed else EXIT_FAILED)
+
+
+@app.command("compare")
+def compare_cmd(
+    baseline: Annotated[Path, typer.Argument(metavar="BASELINE.json", help="summary.json of the baseline run.")],
+    new: Annotated[Path, typer.Argument(metavar="NEW.json", help="summary.json of the new run.")],
+    markdown: Annotated[Path | None, typer.Option("--markdown", help="Also write a markdown report (e.g. for a PR comment).")] = None,
+    warn_only: Annotated[list[str] | None, typer.Option("--warn-only", metavar="CHECK_TYPE", help="A check type whose new failures only need review and don't fail the comparison (repeatable, or comma-separated).")] = None,
+    max_drop: Annotated[float, typer.Option("--max-drop", min=0, max=1, help="Fail if the pass rate (excluding --warn-only types) drops by more than this fraction.")] = 0.0,
+) -> None:
+    """Compare two summary.json files. Exit 1 on a regression, 2 on an unreadable file."""
+    console = Console()
+    try:
+        old_summary, new_summary = load_summary(baseline), load_summary(new)
+    except CompareError as e:
+        console.print(f"[bold red]Error:[/bold red] {escape(str(e))}", highlight=False)
+        raise typer.Exit(EXIT_INVALID)
+    types = [t.strip() for value in warn_only or [] for t in value.split(",") if t.strip()]
+    cmp = compare(old_summary, new_summary, warn_only=types, max_drop=max_drop)
+    print_comparison(cmp, console)
+    if markdown is not None:
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(markdown_report(cmp), encoding="utf-8")
+        console.print(f"[dim]Markdown report: {escape(str(markdown))}[/dim]", highlight=False)
+    raise typer.Exit(EXIT_FAILED if cmp.failed else EXIT_OK)
