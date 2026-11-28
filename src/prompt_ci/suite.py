@@ -7,7 +7,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 from prompt_ci.checks import Check, CheckConfigError, CheckEnv, LlmJudge, build_check
-from prompt_ci.judge import JudgeSettings
+from prompt_ci.judge import ANTHROPIC_PROVIDER, DEFAULT_JEV_THRESHOLD, JEV_PROVIDER, JudgeSettings
 from prompt_ci.template import TemplateError, render
 
 
@@ -69,14 +69,34 @@ Target = Annotated[PromptTarget | PythonTarget, Field(discriminator="type")]
 
 
 class JudgeConfig(_Strict):
-    """Suite-level settings for llm_judge checks. A check's own `model` overrides `model` only."""
+    """Suite-level settings for llm_judge checks (also `prompt-ci rejudge --judge-config`). A check's
+    own `model` overrides `model` only. provider "anthropic" (the default) is Claude; provider
+    "openrouter-jev" is TypeSafe's Jev, which takes a `threshold` and none of the Claude settings."""
 
+    provider: Literal["anthropic", "openrouter-jev"] = ANTHROPIC_PROVIDER
     model: str = Field(min_length=1)
     max_tokens: int = Field(default=1024, gt=0)
     thinking: Literal["adaptive", "disabled"] | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    threshold: float | None = Field(default=None, gt=0, lt=1, description="Jev: answer yes when P(yes) >= threshold.")
+
+    @model_validator(mode="after")
+    def _per_provider(self):
+        if self.provider == JEV_PROVIDER:
+            extra = [k for k in ("max_tokens", "thinking", "effort") if k in self.model_fields_set]
+            if extra:
+                raise ValueError(f"{', '.join(extra)}: not used by provider {JEV_PROVIDER} (Jev takes model and threshold)")
+            if self.model.startswith("~"):
+                raise ValueError(f"model: {self.model!r} is an alias that moves to new releases; pin a version "
+                                 "(e.g. typesafe/jev-1.14) so cached answers belong to the model that gave them")
+        elif self.threshold is not None:
+            raise ValueError(f"threshold: only used by provider {JEV_PROVIDER}")
+        return self
 
     def settings(self) -> JudgeSettings:
+        if self.provider == JEV_PROVIDER:
+            threshold = self.threshold if self.threshold is not None else DEFAULT_JEV_THRESHOLD
+            return JudgeSettings(self.model, provider=JEV_PROVIDER, threshold=threshold)
         return JudgeSettings(self.model, self.max_tokens, self.thinking, self.effort)
 
 

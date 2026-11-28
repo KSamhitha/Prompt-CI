@@ -18,6 +18,16 @@ def _no_real_api(monkeypatch):
     monkeypatch.setattr(anthropic, "AsyncAnthropic", boom)
     monkeypatch.setattr(anthropic, "Anthropic", boom)
 
+    # Nor OpenRouter: no key, and the Jev judge's real HTTP client can't be created (tests hand it
+    # a client on an httpx2.MockTransport instead).
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    import prompt_ci.judge
+
+    def no_http(*a, **k):
+        raise AssertionError("a test tried to create a real HTTP client")
+
+    monkeypatch.setattr(prompt_ci.judge, "_new_http_client", no_http)
+
 
 def write(dir: Path, files: dict[str, str]) -> None:
     for name, text in files.items():

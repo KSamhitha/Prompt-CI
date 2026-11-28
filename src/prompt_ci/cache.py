@@ -47,8 +47,20 @@ JUDGE_SUBDIR = "judge"  # judge verdicts live in their own folder, apart from ta
 def judge_cache_key(request: Any) -> str:
     """sha256 of everything a judge sees: its model and settings, the rendered question, the judged
     content, the evidence and the input (None unless include_input). `request` is a JudgeRequest.
-    Nothing about the target is in it, so changing a question never re-runs the target."""
+    Nothing about the target is in it, so changing a question never re-runs the target.
+
+    A Jev judge's key is its provider, model and the exact `state` and `questions` it is sent (so:
+    the question, content, evidence and input). The threshold is NOT in it: the cache stores p_yes,
+    and the answer is re-derived at the current threshold, so changing the threshold costs nothing."""
+    from prompt_ci.judge import JEV_PROVIDER, jev_body
+
     s = request.settings
+    if s.provider == JEV_PROVIDER:
+        body = jev_body(s.model, request.question, request.content, request.context)
+        parts: dict[str, Any] = {"v": KEY_VERSION, "kind": "judge", "provider": s.provider, **body}
+        blob = json.dumps(parts, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    # The Claude recipe is unchanged (no provider field), so existing cache entries still hit.
     parts = {
         "v": KEY_VERSION,
         "kind": "judge",

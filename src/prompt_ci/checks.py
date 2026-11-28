@@ -23,7 +23,7 @@ from typing import Any, ClassVar, Literal
 import jsonschema
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from prompt_ci.judge import JudgeContext, JudgeSettings, Verdict
+from prompt_ci.judge import NO_REASON_JEV, JudgeContext, JudgeSettings, Verdict
 from prompt_ci.template import TemplateError, placeholders, render
 
 # "error": the check itself could not reach a verdict (e.g. the judge failed). Counts as failed.
@@ -542,10 +542,25 @@ class _JudgeParams(CheckParams):
     @field_validator("expect", mode="before")
     @classmethod
     def _yaml_yes_no(cls, v: Any) -> Any:
-        # YAML 1.1 (PyYAML) reads a bare `expect: yes` as True; accept it as the word it was.
-        if isinstance(v, bool):
-            return "yes" if v else "no"
-        return v.strip().lower() if isinstance(v, str) else v
+        return normalize_expect(v)
+
+
+def normalize_expect(v: Any) -> Any:
+    """YAML 1.1 (PyYAML) reads a bare `expect: yes` as True; accept it as the word it was."""
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    return v.strip().lower() if isinstance(v, str) else v
+
+
+def decide_verdict(verdict: Verdict, expect: str, threshold: float | None = None) -> CheckResult:
+    """Pass when the answer equals `expect`. The detail has the reason, or for a judge with no
+    reason (Jev) its P(yes) and threshold."""
+    if verdict.p_yes is not None:
+        at = f", threshold {threshold:g}" if threshold is not None else ""
+        reason = f": p_yes {verdict.p_yes:.3f}{at} {NO_REASON_JEV}"
+    else:
+        reason = f": {verdict.reason}" if verdict.reason else ""
+    return CheckResult(verdict.answer == expect, f"{verdict.answer} (expected {expect}){reason}")
 
 
 @dataclass
@@ -604,9 +619,7 @@ class LlmJudge(Check):
 
     def decide(self, verdict: Verdict) -> CheckResult:
         """For a verdict with an answer; judge errors are handled by the runner."""
-        expect = self.params.expect
-        reason = f": {verdict.reason}" if verdict.reason else ""
-        return CheckResult(verdict.answer == expect, f"{verdict.answer} (expected {expect}){reason}")
+        return decide_verdict(verdict, self.params.expect, self.settings.threshold)
 
     def check(self, value, test, context):
         return CheckResult(False, "llm_judge checks need the runner (it makes the judge call)")

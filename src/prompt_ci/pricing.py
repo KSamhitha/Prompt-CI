@@ -15,6 +15,9 @@ PRICING: dict[str, tuple[float, float]] = {
     "claude-sonnet-4-6": (3.00, 15.00),
     "claude-haiku-5-5": (0.10, 0.50),
     "claude-haiku-4-5": (1.00, 5.00),
+    # TypeSafe Jev via OpenRouter (openrouter.ai/typesafe/jev-1.14, checked 2026-11-27). Output is free.
+    # Only a fallback: a Jev verdict is priced from the response's usage.cost when it has one.
+    "typesafe/jev-1.14": (0.042, 0.00),
 }
 
 # Claude Haiku 5.5 is priced higher for prompts over 100K input tokens.
