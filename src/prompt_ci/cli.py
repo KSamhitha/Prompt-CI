@@ -1,6 +1,7 @@
 """prompt-ci command line."""
 
 import logging
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -25,6 +26,8 @@ app = typer.Typer(add_completion=False, no_args_is_help=True, help="Unit tests f
 # errored or was skipped; 2 invalid suite or arguments. For `compare`: 0 no regressions, 1 a
 # regression (or a pass-rate drop beyond --max-drop), 2 an invalid or unreadable summary.json.
 # `label` and `calibrate`: 0, or 2 for a bad or unreadable file (calibrate has no pass/fail gate).
+# `rejudge`: 0 every re-judged check got an answer; 1 a judge error or the cost guard stopped calls;
+# 2 a bad results file, judge config or --env-file, or no key for the judge.
 EXIT_OK, EXIT_FAILED, EXIT_INVALID = 0, 1, 2
 
 
@@ -138,6 +141,79 @@ def label_cmd(
         raise typer.Exit(EXIT_OK)
     Session(loaded, labels, results, io).run()
     raise typer.Exit(EXIT_OK)
+
+
+@app.command("rejudge")
+def rejudge_cmd(
+    results: Annotated[Path, typer.Argument(metavar="RESULTS.jsonl", help="A results file from prompt-ci run.")],
+    judge_config: Annotated[str, typer.Option("--judge-config", help="The judge to ask: a YAML file, or inline YAML, e.g. \"{provider: openrouter-jev, model: typesafe/jev-1.14, threshold: 0.5}\".")],
+    out: Annotated[Path | None, typer.Option("--out", help="New results file (JSONL) to write. Required unless --dry-run.")] = None,
+    repeat: Annotated[int, typer.Option("--repeat", min=1, max=50, help="Ask each question N times (answers 2..N skip the cache); every answer is kept.")] = 1,
+    env_file: Annotated[list[Path] | None, typer.Option("--env-file", help=".env file with the judge's key (repeatable; never overrides the environment).")] = None,
+    max_cost: Annotated[float, typer.Option("--max-cost", min=0, help="Stop starting new judge calls once this much (USD) is spent.")] = DEFAULT_MAX_COST,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be called and the estimated cost; call and write nothing.")] = False,
+    no_cache: Annotated[bool, typer.Option("--no-cache", help="Don't read the judge cache (answers are still written to it).")] = False,
+    timeout: Annotated[float, typer.Option("--timeout", min=1, help="Per-call timeout in seconds.")] = DEFAULT_TIMEOUT_S,
+    concurrency: Annotated[int, typer.Option("--concurrency", min=1, help="Calls in flight at once.")] = DEFAULT_CONCURRENCY,
+    cache_dir: Annotated[Path, typer.Option("--cache-dir", help="Cache folder.")] = DEFAULT_CACHE_DIR,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Log every call.")] = False,
+) -> None:
+    """Re-ask only the llm_judge checks of a results file with another judge; the target is not re-run."""
+    from prompt_ci import rejudge as rj
+    from prompt_ci.judge import JEV_KEY_ENV, JEV_PROVIDER, NO_OPENROUTER_KEY
+    from prompt_ci.targets import NO_CREDENTIALS, has_credentials
+
+    console = Console()
+    logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(name)s %(message)s")
+
+    def fail(message: str) -> None:
+        console.print(f"[bold red]Error:[/bold red] {escape(message)}", highlight=False)
+        raise typer.Exit(EXIT_INVALID)
+
+    if out is None and not dry_run:
+        fail("--out is required (the new results file), unless --dry-run")
+    if out is not None and results.resolve() == out.resolve():
+        fail("--out must be a new file, not the results file being re-judged")
+    try:
+        settings = rj.load_judge_config(judge_config)
+        loaded = rj.load(results, settings)
+    except rj.RejudgeError as e:
+        fail(str(e))
+
+    # Credentials: the real environment, then --env-file(s) in order, then .env in the current
+    # folder. Nothing is overridden; only file and variable names are printed, never values.
+    files = list(env_file or [])
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        fail(f"--env-file: file not found: {', '.join(str(m.resolve()) for m in missing)}")
+    for load in load_env_files([(str(f), f.resolve()) for f in files]):
+        console.print(f"[dim]{escape(format_env_line(load))}[/dim]", highlight=False)
+    load_dotenv(find_dotenv(usecwd=True), override=False)
+
+    if settings.provider == JEV_PROVIDER:
+        no_key = None if os.environ.get(JEV_KEY_ENV) else NO_OPENROUTER_KEY
+    else:
+        no_key = None if has_credentials() else NO_CREDENTIALS
+
+    cache = Cache(cache_dir)
+    if dry_run:
+        rows = rj.plan(loaded, cache, repeat=repeat, use_cache=not no_cache)
+        key_note = (f"a real run needs the key: {no_key}") if no_key and any(r.calls for r in rows) else None
+        rj.print_plan(results, settings, loaded, rows, repeat=repeat, max_cost=max_cost, key_note=key_note,
+                      console=console)
+        raise typer.Exit(EXIT_OK)
+    if no_key and loaded.jobs:
+        fail(no_key)
+
+    report = rj.rejudge(loaded, settings, results.name, cache=cache, use_cache=not no_cache, repeat=repeat,
+                        max_cost=max_cost, timeout=timeout, concurrency=concurrency)
+    try:
+        rj.write(report, out)
+    except OSError as e:
+        fail(f"can't write {out}: {e}")
+    rj.print_report(report, console)
+    console.print(f"[dim]Results: {escape(str(out))}[/dim]", highlight=False)
+    raise typer.Exit(EXIT_OK if report.ok else EXIT_FAILED)
 
 
 @app.command("calibrate")

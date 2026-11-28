@@ -1,0 +1,5 @@
+# A judge config for `prompt-ci rejudge --judge-config`: TypeSafe's Jev through OpenRouter.
+# The key comes from OPENROUTER_API_KEY (environment, --env-file or a .env in the current folder).
+provider: openrouter-jev
+model: typesafe/jev-1.14   # pinned; not the ~typesafe/jev-latest alias
+threshold: 0.5             # answer "yes" when P(yes) >= 0.5; changing it never costs a call

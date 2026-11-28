@@ -80,18 +80,15 @@ class Loaded:
     no_request: int = 0  # judge checks from a results file written before judge_request existed
 
 
-def read_judge_checks(path: Path, check_type: str = "llm_judge") -> list[tuple[dict[str, Any], str, dict[str, Any]]]:
-    """(result row, check name, check record) for every `check_type` check in a results JSONL, in
-    file order. The name is the check's `name`, or its question shortened; a second check with the
-    same name in one test gets " #2". `load_items` and `prompt-ci calibrate` both key on it."""
+def read_result_rows(path: Path) -> list[dict[str, Any]]:
+    """Every result row of a results JSONL, in file order (raises LabelError for a bad file)."""
     if not path.is_file():
         raise LabelError(f"results file not found: {path}")
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as e:
         raise LabelError(f"can't read results file {path}: {e}") from None
-    out = []
-    rows = 0
+    rows = []
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -101,7 +98,23 @@ def read_judge_checks(path: Path, check_type: str = "llm_judge") -> list[tuple[d
             raise LabelError(f"{path.name} line {n} is not JSON ({e.msg}); is this a prompt-ci results file?") from None
         if not isinstance(row, dict) or not isinstance(row.get("test_id"), str) or not isinstance(row.get("checks"), list):
             raise LabelError(f"{path.name} line {n} is not a prompt-ci result (needs test_id and checks)")
-        rows += 1
+        rows.append(row)
+    if not rows:
+        raise LabelError(f"{path.name} has no results")
+    return rows
+
+
+def read_judge_checks(path: Path, check_type: str = "llm_judge") -> list[tuple[dict[str, Any], str, dict[str, Any]]]:
+    """(result row, check name, check record) for every `check_type` check in a results JSONL, in
+    file order. The name is the check's `name`, or its question shortened; a second check with the
+    same name in one test gets " #2". `load_items`, `prompt-ci calibrate` and `rejudge` all key on it."""
+    return judge_checks_of(read_result_rows(path), check_type)
+
+
+def judge_checks_of(rows: list[dict[str, Any]], check_type: str = "llm_judge") -> list[tuple[dict[str, Any], str, dict[str, Any]]]:
+    """read_judge_checks for rows already read (the tuples hold the rows' own dicts)."""
+    out = []
+    for row in rows:
         names_seen: dict[str, int] = {}
         for check in row["checks"]:
             if not isinstance(check, dict) or check.get("type") != check_type:
@@ -112,8 +125,6 @@ def read_judge_checks(path: Path, check_type: str = "llm_judge") -> list[tuple[d
             if names_seen[name] > 1:  # two checks with the same name in one test
                 name = f"{name} #{names_seen[name]}"
             out.append((row, name, check))
-    if rows == 0:
-        raise LabelError(f"{path.name} has no results")
     return out
 
 
