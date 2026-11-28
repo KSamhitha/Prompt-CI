@@ -14,6 +14,13 @@ agreement, Cohen's kappa and the 2x2 table; the others are counted and reported.
 With a handful of labels a percentage is easy to over-read, so agreement also gets a Wilson 95%
 confidence interval. Kappa is "n/a" when it can't be computed (no items, or both raters used one
 answer only, so chance agreement is 1).
+
+For a judge that answers with a probability (Jev's p_yes), each question also gets a threshold
+sweep: the compared items re-scored as if the judge said "yes" whenever p_yes >= t, for t = 0.1 to
+0.9, with agreement, precision and recall ("yes" is the positive class) and kappa. The best threshold
+is the highest kappa (ties: agreement, then nearest 0.5). When records have `repeats` (rejudge
+--repeat), each question gets a flip rate: the share of items with 2+ valid answers whose answers
+were not all the same. Every judged item counts, labelled or not.
 """
 
 import json
@@ -27,6 +34,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from prompt_ci.compare import _md
+from prompt_ci.judge import NO_REASON_JEV
 from prompt_ci.label import (LABELLED, LEFT, SKIPPED, STALE, UNSURE, Item, LabelError, Labels, load_items,
                              printable, read_judge_checks)
 
@@ -121,6 +129,121 @@ class Stats:
                 "judge_errors": self.judge_errors, "unlabelled": self.unlabelled, "total": self.total}
 
 
+# --- threshold sweep (judges with P(yes), e.g. Jev) ------------------------------------------------
+
+THRESHOLDS = tuple(i / 10 for i in range(1, 10))  # 0.1 .. 0.9
+
+
+@dataclass
+class SweepRow:
+    """The 2x2 table if the judge had answered "yes" whenever p_yes >= threshold. "yes" is the
+    positive class for precision and recall."""
+
+    threshold: float
+    yy: int = 0
+    yn: int = 0
+    ny: int = 0
+    nn: int = 0
+
+    @property
+    def n(self) -> int:
+        return self.yy + self.yn + self.ny + self.nn
+
+    @property
+    def agree(self) -> int:
+        return self.yy + self.nn
+
+    @property
+    def agreement(self) -> float | None:
+        return self.agree / self.n if self.n else None
+
+    @property
+    def precision(self) -> float | None:
+        return self.yy / (self.yy + self.yn) if self.yy + self.yn else None
+
+    @property
+    def recall(self) -> float | None:
+        return self.yy / (self.yy + self.ny) if self.yy + self.ny else None
+
+    @property
+    def kappa(self) -> float | None:
+        return cohen_kappa(self.yy, self.yn, self.ny, self.nn)
+
+    def to_json(self) -> dict[str, Any]:
+        return {"threshold": self.threshold, "agree": self.agree, "agreement": self.agreement,
+                "precision": self.precision, "recall": self.recall, "kappa": self.kappa,
+                "confusion": {"judge_yes_me_yes": self.yy, "judge_yes_me_no": self.yn,
+                              "judge_no_me_yes": self.ny, "judge_no_me_no": self.nn}}
+
+
+@dataclass
+class Sweep:
+    n: int  # compared items that have a p_yes
+    rows: list[SweepRow]
+    best: float | None  # highest kappa; ties (and all-n/a kappa) go to agreement, then nearest 0.5
+    current: float | None = None  # the threshold the verdicts were made with, when they all agree on one
+
+    def to_json(self) -> dict[str, Any]:
+        return {"n": self.n, "best": self.best, "current": self.current, "rows": [r.to_json() for r in self.rows]}
+
+
+def threshold_sweep(pairs: list[tuple[float, str]], current: float | None = None) -> Sweep:
+    """pairs: (judge p_yes, my yes/no) for compared items."""
+    rows = []
+    for t in THRESHOLDS:
+        row = SweepRow(t)
+        for p, me in pairs:
+            cell = ("y" if p >= t else "n") + ("y" if me == "yes" else "n")
+            setattr(row, cell, getattr(row, cell) + 1)
+        rows.append(row)
+    best = None
+    if pairs:
+        best = max(rows, key=lambda r: (r.kappa is not None, r.kappa if r.kappa is not None else 0.0,
+                                        r.agreement or 0.0, -abs(r.threshold - 0.5))).threshold
+    return Sweep(len(pairs), rows, best, current)
+
+
+# --- self-consistency (rejudge --repeat) -----------------------------------------------------------
+
+
+@dataclass
+class Flips:
+    """How often a judge's repeated answers to the same item disagree."""
+
+    items: int = 0  # items with at least 2 valid (yes/no) answers
+    flipped: int = 0  # of those, items whose answers weren't all the same
+    answers: int = 0  # the most answers any item had (N of --repeat N)
+    errors: int = 0  # repeat answers that were judge errors (left out)
+    spread_total: float = 0.0  # sum over items of max(p_yes) - min(p_yes)
+    spread_items: int = 0
+
+    @property
+    def rate(self) -> float | None:
+        return self.flipped / self.items if self.items else None
+
+    @property
+    def mean_spread(self) -> float | None:
+        return self.spread_total / self.spread_items if self.spread_items else None
+
+    def add(self, repeats: list[Any]) -> None:
+        records = [r for r in repeats if isinstance(r, dict)]
+        answers = [r.get("answer") for r in records if r.get("answer") in ("yes", "no") and not r.get("error")]
+        self.errors += len(records) - len(answers)
+        self.answers = max(self.answers, len(records))
+        if len(answers) < 2:
+            return
+        self.items += 1
+        self.flipped += len(set(answers)) > 1
+        ps = [r["p_yes"] for r in records if isinstance(r.get("p_yes"), (int, float)) and not isinstance(r.get("p_yes"), bool)]
+        if len(ps) >= 2:
+            self.spread_total += max(ps) - min(ps)
+            self.spread_items += 1
+
+    def to_json(self) -> dict[str, Any]:
+        return {"items": self.items, "flipped": self.flipped, "flip_rate": self.rate, "answers_per_item": self.answers,
+                "repeat_errors": self.errors, "mean_p_yes_range": self.mean_spread}
+
+
 # --- matching --------------------------------------------------------------------------------------
 
 
@@ -157,6 +280,8 @@ class Calibration:
     bad_lines: int = 0
     allow_question_change: bool = False
     question_changed: dict[str, int] = field(default_factory=dict)  # by check name: labels used despite a reworded question
+    sweeps: dict[str, Sweep] = field(default_factory=dict)  # by check name, only where verdicts have p_yes
+    flips: dict[str, Flips] = field(default_factory=dict)  # by check name, only where records have repeats
 
     def notes(self) -> list[str]:
         out = []
@@ -190,7 +315,9 @@ class Calibration:
                 "judge_checks_not_asked": self.not_asked,
                 "unreadable_label_lines": self.bad_lines,
                 "allow_question_change": self.allow_question_change,
-                "question_changed": dict(self.question_changed)}
+                "question_changed": dict(self.question_changed),
+                "threshold_sweep": {name: s.to_json() for name, s in self.sweeps.items()},
+                "self_consistency": {name: f.to_json() for name, f in self.flips.items()}}
 
 
 def content_start(item: Item, limit: int = CONTENT_CHARS) -> str:
@@ -201,8 +328,7 @@ def content_start(item: Item, limit: int = CONTENT_CHARS) -> str:
 def calibrate(results: Path, labels_path: Path, *, allow_question_change: bool = False) -> Calibration:
     try:
         loaded = load_items(results)  # same items, keys and hashes as `prompt-ci label`
-        verdicts = {(row["test_id"], name): check.get("verdict")
-                    for row, name, check in read_judge_checks(results)}
+        records = {(row["test_id"], name): check for row, name, check in read_judge_checks(results)}
         if not labels_path.is_file():
             raise LabelError(f"labels file not found: {labels_path}")
         labels = Labels.read(labels_path)
@@ -218,9 +344,15 @@ def calibrate(results: Path, labels_path: Path, *, allow_question_change: bool =
     for name in sorted({it.check for it in loaded.items}):
         cal.questions[name] = Stats()
 
+    sweep_pairs: dict[str, list[tuple[float, str]]] = {}
+    thresholds: dict[str, set[Any]] = {}
     for it in sorted(loaded.items, key=lambda i: (i.check, i.test_id)):
-        verdict = verdicts.get(it.key) or {}
+        record = records.get(it.key) or {}
+        verdict = record.get("verdict") or {}
         judge = verdict.get("answer")
+        p_yes = _p_yes(verdict)
+        if isinstance(record.get("repeats"), list):
+            cal.flips.setdefault(it.check, Flips()).add(record["repeats"])
         state = labels.state(it, ignore_question=allow_question_change)
         rec = labels.latest.get(it.key) or {}
         if state not in (LEFT, STALE) and rec.get("question_hash") != it.question_hash:  # only with the flag
@@ -230,12 +362,29 @@ def calibrate(results: Path, labels_path: Path, *, allow_question_change: bool =
             bucket = "compared" if judge in ("yes", "no") else "judge_errors"
         for stats in (cal.questions[it.check], cal.overall):
             stats.add(bucket, judge, rec.get("answer"))
+        if bucket == "compared" and p_yes is not None:
+            sweep_pairs.setdefault(it.check, []).append((p_yes, rec.get("answer")))
+            thresholds.setdefault(it.check, set()).add(verdict.get("threshold"))
         if bucket == "unsure" or (bucket == "compared" and judge != rec.get("answer")):
             reason = str(verdict.get("reason") or verdict.get("error") or "")
+            if not reason and p_yes is not None:
+                reason = f"p_yes {p_yes:.3f} {NO_REASON_JEV}"
             case = Case(it.test_id, it.check, it.question, judge if judge in ("yes", "no") else None, reason,
                         rec.get("answer", ""), rec.get("note") or "", content_start(it))
             (cal.unsure if bucket == "unsure" else cal.disagreements).append(case)
+    for name, pairs in sorted(sweep_pairs.items()):
+        used = thresholds.get(name, set())
+        current = next(iter(used)) if len(used) == 1 and isinstance(next(iter(used)), (int, float)) else None
+        cal.sweeps[name] = threshold_sweep(pairs, current)
+    cal.flips = dict(sorted(cal.flips.items()))
     return cal
+
+
+def _p_yes(verdict: dict[str, Any]) -> float | None:
+    p = verdict.get("p_yes")
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:
+        return None
+    return float(p)
 
 
 # --- formatting ------------------------------------------------------------------------------------
@@ -288,6 +437,29 @@ TABLES = (("Agreement by question (judge answer vs yours)", "Agreement by questi
           ("Not compared", "Not compared", LEFT_OUT_COLUMNS, _left_out_cells))
 
 
+SWEEP_COLUMNS = ("threshold", "agree", "agreement", "precision", "recall", "kappa")
+FLIP_COLUMNS = ("items", "answers", "flipped", "flip rate", "p_yes range")
+
+
+def _sweep_cells(row: SweepRow) -> list[str]:
+    return [f"{row.threshold:.1f}", f"{row.agree}/{row.n}", _pct(row.agreement), _pct(row.precision),
+            _pct(row.recall), _kappa(row.kappa)]
+
+
+def _sweep_mark(sweep: Sweep, row: SweepRow) -> str:
+    marks = []
+    if row.threshold == sweep.best:
+        marks.append("best")
+    if sweep.current is not None and math.isclose(row.threshold, sweep.current):
+        marks.append("current")
+    return ", ".join(marks)
+
+
+def _flip_cells(f: Flips) -> list[str]:
+    spread = "n/a" if f.mean_spread is None else f"{f.mean_spread:.3f}"
+    return [str(f.items), str(f.answers), str(f.flipped), _pct(f.rate), spread]
+
+
 def _rows(cal: Calibration) -> list[tuple[str, Stats]]:
     return list(cal.questions.items()) + [(OVERALL, cal.overall)]
 
@@ -325,6 +497,26 @@ def print_calibration(cal: Calibration, console: Console) -> None:
         t.add_row("judge: no", str(s.ny), str(s.nn))
         console.print(t)
 
+    for name, sweep in cal.sweeps.items():
+        t = Table(title=f"Threshold sweep: {safe(name)} ({sweep.n} compared; yes if p_yes >= t)",
+                  title_justify="left")
+        for col in SWEEP_COLUMNS:
+            t.add_column(col, justify="right", no_wrap=True)
+        t.add_column("")
+        for row in sweep.rows:
+            mark = _sweep_mark(sweep, row)
+            t.add_row(*_sweep_cells(row), mark, style="bold" if row.threshold == sweep.best else None)
+        console.print(t)
+
+    if cal.flips:
+        t = Table(title="Self-consistency (rejudge --repeat): how often repeated answers disagree", title_justify="left")
+        t.add_column("question", overflow="fold", min_width=12)
+        for col in FLIP_COLUMNS:
+            t.add_column(col, justify="right", no_wrap=True)
+        for name, f in cal.flips.items():
+            t.add_row(safe(name), *_flip_cells(f))
+        console.print(t)
+
     for title, cases in (("Disagreements", cal.disagreements), ("Unsure", cal.unsure)):
         if not cases:
             continue
@@ -354,6 +546,23 @@ def markdown_report(cal: Calibration) -> str:
             continue
         lines += [f"#### Confusion: {_md(name)}", "", "| | You: yes | You: no |", "|---|---:|---:|",
                   f"| **Judge: yes** | {s.yy} | {s.yn} |", f"| **Judge: no** | {s.ny} | {s.nn} |", ""]
+    for name, sweep in cal.sweeps.items():
+        lines += [f"#### Threshold sweep: {_md(name)}", "",
+                  f"{sweep.n} compared; the judge answers yes when p_yes >= threshold.", "",
+                  "| " + " | ".join(c[0].upper() + c[1:] for c in SWEEP_COLUMNS) + " | |",
+                  "|" + "---:|" * len(SWEEP_COLUMNS) + "---|"]
+        for row in sweep.rows:
+            cells = _sweep_cells(row)
+            if row.threshold == sweep.best:
+                cells = [f"**{c}**" for c in cells]
+            lines.append("| " + " | ".join(cells) + f" | {_sweep_mark(sweep, row)} |")
+        lines.append("")
+    if cal.flips:
+        lines += ["#### Self-consistency (rejudge --repeat)", "",
+                  "| Question | " + " | ".join(c[0].upper() + c[1:] for c in FLIP_COLUMNS) + " |",
+                  "|---|" + "---:|" * len(FLIP_COLUMNS)]
+        lines += [f"| {_md(name)} | " + " | ".join(_flip_cells(f)) + " |" for name, f in cal.flips.items()]
+        lines.append("")
     for title, cases in (("Disagreements", cal.disagreements), ("Unsure", cal.unsure)):
         lines += [f"#### {title} ({len(cases)})", ""]
         if not cases:

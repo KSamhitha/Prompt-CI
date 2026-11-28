@@ -314,3 +314,128 @@ def test_the_example_labels_file_calibrates():
     assert (s.total, s.compared, s.agree, s.unsure, s.stale) == (6, 5, 4, 1, 0) and not cal.orphans
     assert s.kappa == pytest.approx(0.545, abs=1e-3)  # (0.8 - 0.56) / (1 - 0.56)
     assert [d.test_id for d in cal.disagreements] == ["long-function"]
+
+
+# --- threshold sweep (judges with p_yes) -----------------------------------------------------------
+
+from prompt_ci.calibrate import Flips, threshold_sweep  # noqa: E402
+
+# (judge p_yes, my label), worked by hand below.
+SWEEP_PAIRS = [(0.95, "yes"), (0.75, "yes"), (0.55, "no"), (0.35, "yes"), (0.15, "no")]
+
+
+def test_sweep_maths_on_a_hand_worked_example():
+    rows = {r.threshold: r for r in threshold_sweep(SWEEP_PAIRS).rows}
+    assert list(rows) == [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+    # t=0.5: judge yes for .95 .75 .55 -> yy 2, yn 1, ny 1, nn 1. Agreement 3/5; precision 2/3; recall 2/3.
+    # Judge yes .6, me yes .6 -> expected .36 + .16 = .52; kappa (.6 - .52) / .48 = 1/6.
+    r = rows[0.5]
+    assert (r.yy, r.yn, r.ny, r.nn) == (2, 1, 1, 1)
+    assert r.agreement == pytest.approx(0.6) and r.precision == pytest.approx(2 / 3) and r.recall == pytest.approx(2 / 3)
+    assert r.kappa == pytest.approx(1 / 6)
+    # t=0.3: yy 3, yn 1, nn 1 -> agreement .8, precision .75, recall 1; expected .48 + .08 = .56 -> kappa .24/.44
+    r = rows[0.3]
+    assert (r.yy, r.yn, r.ny, r.nn) == (3, 1, 0, 1)
+    assert r.precision == pytest.approx(0.75) and r.recall == 1.0 and r.kappa == pytest.approx(0.24 / 0.44)
+    # t=0.6: yy 2, ny 1, nn 2 -> agreement .8, precision 1, recall 2/3; expected .24 + .24 = .48 -> kappa .32/.52
+    r = rows[0.6]
+    assert (r.yy, r.yn, r.ny, r.nn) == (2, 0, 1, 2) and r.precision == 1.0
+    assert r.kappa == pytest.approx(0.32 / 0.52)
+    # t=0.1: the judge always says yes: kappa 0 (computable), precision 3/5, recall 1
+    assert rows[0.1].kappa == pytest.approx(0.0) and rows[0.1].precision == pytest.approx(0.6)
+
+
+def test_best_threshold_is_highest_kappa_with_ties_to_agreement_then_nearest_half():
+    sweep = threshold_sweep(SWEEP_PAIRS)
+    # 0.6 and 0.7 tie on kappa (.615) and agreement (.8): 0.6 is nearer 0.5.
+    assert sweep.best == 0.6 and sweep.n == 5
+
+
+def test_p_yes_equal_to_the_threshold_counts_as_yes():
+    rows = {r.threshold: r for r in threshold_sweep([(0.5, "yes"), (0.2, "no")]).rows}
+    assert rows[0.5].yy == 1 and rows[0.2].yn == 1
+
+
+def test_precision_and_recall_are_none_without_a_denominator():
+    rows = {r.threshold: r for r in threshold_sweep([(0.05, "no"), (0.02, "no")]).rows}
+    assert rows[0.5].precision is None and rows[0.5].recall is None and rows[0.5].kappa is None
+    assert threshold_sweep([]).best is None
+
+
+def jev_check(name, content, p_yes, threshold=0.5, repeats=None):
+    check = judge_check(name, content, answer="yes" if p_yes >= threshold else "no", reason="")
+    check["verdict"].update({"p_yes": p_yes, "threshold": threshold, "provider": "openrouter-jev",
+                             "model": "typesafe/jev-1.14-20261101"})
+    if repeats is not None:
+        check["repeats"] = repeats
+    return check
+
+
+def test_calibrate_sweeps_only_questions_with_p_yes(tmp_path):
+    rows = [row(f"t{i}", jev_check("jev_q", f"c{i}", p), judge_check("claude_q", f"c{i}"))
+            for i, (p, _) in enumerate(SWEEP_PAIRS)]
+    results = write_jsonl(tmp_path / "r.jsonl", rows)
+    answers = {(f"t{i}", "jev_q"): me for i, (_, me) in enumerate(SWEEP_PAIRS)}
+    answers |= {(f"t{i}", "claude_q"): "no" for i in range(5)}
+    cal = calibrate(results, label(results, tmp_path / "l.jsonl", answers))
+    assert list(cal.sweeps) == ["jev_q"]
+    sweep = cal.sweeps["jev_q"]
+    assert sweep.best == 0.6 and sweep.current == 0.5 and sweep.n == 5
+    data = cal.to_json()["threshold_sweep"]["jev_q"]
+    assert data["best"] == 0.6 and len(data["rows"]) == 9 and data["rows"][4]["kappa"] == pytest.approx(1 / 6)
+    # A Jev disagreement has no reason: show its p_yes instead.
+    (d,) = [c for c in cal.disagreements if c.check == "jev_q" and c.test_id == "t2"]
+    assert d.judge_reason == "p_yes 0.550 (no reason: Jev)"
+
+    res = invoke(results, tmp_path / "l.jsonl", "--markdown", tmp_path / "cal.md")
+    flat = " ".join(res.output.split())
+    assert res.exit_code == 0, res.output
+    assert "Threshold sweep: jev_q (5 compared; yes if p_yes >= t)" in flat and "best" in flat and "current" in flat
+    assert "Threshold sweep: claude_q" not in flat
+    md = (tmp_path / "cal.md").read_text(encoding="utf-8")
+    assert "#### Threshold sweep: jev_q" in md and "| **0.6** |" in md
+
+
+# --- flip rate (rejudge --repeat) ------------------------------------------------------------------
+
+
+def rep(answer, p=None, error=None):
+    r = {"answer": answer, "error": error, "cached": False}
+    if p is not None:
+        r["p_yes"] = p
+    return r
+
+
+def test_flip_rate_maths():
+    f = Flips()
+    f.add([rep("yes", 0.9), rep("yes", 0.8), rep("yes", 0.7)])  # stable; p range .2
+    f.add([rep("yes", 0.6), rep("no", 0.4), rep("yes", 0.55)])  # flipped; p range .2
+    f.add([rep("no"), rep(None, error="judge refused (Jev)")])  # one valid answer: not counted
+    f.add([rep("no"), rep("no")])  # stable, no p_yes
+    assert (f.items, f.flipped, f.answers, f.errors) == (3, 1, 3, 1)
+    assert f.rate == pytest.approx(1 / 3)
+    assert f.mean_spread == pytest.approx(0.2)
+    assert Flips().rate is None and Flips().mean_spread is None
+
+
+def test_calibrate_reports_flip_rate_per_question_from_repeats(tmp_path):
+    stable = [rep("no", 0.2), rep("no", 0.25)]
+    flippy = [rep("yes", 0.55), rep("no", 0.45)]
+    rows = [row("a", jev_check("q1", "ca", 0.2, repeats=stable), jev_check("q2", "ca", 0.55, repeats=flippy)),
+            row("b", jev_check("q1", "cb", 0.55, repeats=flippy), jev_check("q2", "cb", 0.55, repeats=flippy))]
+    results = write_jsonl(tmp_path / "r.jsonl", rows)
+    labels = label(results, tmp_path / "l.jsonl", {("a", "q1"): "no"})
+    cal = calibrate(results, labels)
+    assert cal.flips["q1"].items == 2 and cal.flips["q1"].rate == 0.5  # unlabelled items count too
+    assert cal.flips["q2"].rate == 1.0
+    assert cal.to_json()["self_consistency"]["q1"]["flip_rate"] == 0.5
+    res = invoke(results, labels)
+    assert res.exit_code == 0 and "Self-consistency" in res.output and "50%" in res.output
+
+
+def test_no_sweep_or_flip_tables_for_plain_claude_results(tmp_path):
+    results, answers = table_results(tmp_path, {"yy": 2, "nn": 2})
+    cal = calibrate(results, label(results, tmp_path / "l.jsonl", answers))
+    assert cal.sweeps == {} and cal.flips == {}
+    res = invoke(results, tmp_path / "l.jsonl")
+    assert "Threshold sweep" not in res.output and "Self-consistency" not in res.output
