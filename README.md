@@ -9,7 +9,7 @@ You write a suite in YAML: a **target** (a prompt template sent to Claude, or a 
 - stops calling the model once the run reaches a spending limit;
 - logs tokens, cost and latency for every test;
 - runs **checks** (assertions) on every output, cached or not, and says pass or fail;
-- can ask a **judge model** narrow yes/no questions about an output (`llm_judge`), with its own cache and cost line.
+- can ask a **judge model** narrow yes/no questions about an output (`llm_judge`), with its own cache and cost line. The judge is Claude or TypeSafe's Jev (see [Second judge: Jev](#second-judge-jev)), and `prompt-ci rejudge` re-asks an existing results file's judge questions with another judge without re-running the target.
 
 ## 30-second quickstart (PowerShell)
 
@@ -34,11 +34,14 @@ prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only
 prompt-ci compare BASELINE.json NEW.json [--markdown report.md] [--warn-only CHECK_TYPE ...] [--max-drop 0.0]
 prompt-ci label RESULTS.jsonl --out LABELS.jsonl [--status] [--check-type llm_judge] [--only-question TEXT] [--seed 11]
 prompt-ci calibrate RESULTS.jsonl LABELS.jsonl [--markdown report.md] [--json report.json] [--allow-question-change]
+prompt-ci rejudge RESULTS.jsonl --judge-config JUDGE.yaml|"{...}" --out NEW.jsonl [--repeat N] [--env-file PATH ...]
+                  [--max-cost 1.00] [--dry-run] [--no-cache] [--timeout 60] [--concurrency 5] [--cache-dir .prompt-ci-cache] [-v]
 ```
 
 `compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare), `label` in
-[Hand labels](#hand-labels-prompt-ci-label), and `calibrate` in
-[Calibrating the judge](#calibrating-the-judge-prompt-ci-calibrate). The options below are for `run`.
+[Hand labels](#hand-labels-prompt-ci-label), `calibrate` in
+[Calibrating the judge](#calibrating-the-judge-prompt-ci-calibrate), and `rejudge` in
+[Re-judging a results file](#re-judging-a-results-file-prompt-ci-rejudge). The options below are for `run`.
 
 | Option | Meaning |
 |---|---|
@@ -61,7 +64,7 @@ Exit codes:
 
 In PowerShell, read the code with `$LASTEXITCODE` right after the command.
 
-`ANTHROPIC_API_KEY` comes from the environment, from a suite's `env_file` (see [Environment files](#environment-files-env_file)), or from a `.env` file in the current folder (see `.env.example`).
+`ANTHROPIC_API_KEY` comes from the environment, from a suite's `env_file` (see [Environment files](#environment-files-env_file)), or from a `.env` file in the current folder (see `.env.example`). The Jev judge uses `OPENROUTER_API_KEY`, found the same way.
 
 ## Suite format
 
@@ -299,6 +302,38 @@ target, and changing `expect` costs nothing. Judge errors are never cached.
 **Cost.** Judge spend counts toward `--max-cost`. Once the limit is reached, judge checks that
 would need a new call are `not run`, with that reason as the detail. Judge calls share the run's
 `--concurrency` limit and `--timeout`. Target cost and judge cost are reported separately.
+
+### Second judge: Jev
+
+[Jev](https://openrouter.ai/docs/guides/community/jev.md) is TypeSafe's non-generative decision
+model, reached through OpenRouter's Decisions API. It doesn't write an answer. For a yes/no
+question it returns the **probability of yes**, with no reason. It is cheap ($0.042 per million
+input tokens, output free), so it suits a second opinion next to Claude. Select it in the `judge`
+section of a suite, or in the judge config of [`rejudge`](#re-judging-a-results-file-prompt-ci-rejudge):
+
+```yaml
+judge:
+  provider: openrouter-jev     # default: anthropic (Claude)
+  model: typesafe/jev-1.14     # pin a version; the ~typesafe/jev-latest alias is refused
+  threshold: 0.5               # answer "yes" when P(yes) >= threshold (default 0.5)
+```
+
+| Key | Meaning |
+|---|---|
+| `provider` | `anthropic` (default) or `openrouter-jev`. |
+| `model` | A pinned Jev version, e.g. `typesafe/jev-1.14`. An alias starting with `~` is a load error, because cached answers would no longer belong to the model that gave them. A check's own `model` overrides it as for Claude. |
+| `threshold` | Between 0 and 1, exclusive (default 0.5). The answer is `yes` when `p_yes >= threshold`. Only for Jev. |
+
+`max_tokens`, `thinking` and `effort` are Claude settings. With Jev they're a load error.
+
+- **Key:** `OPENROUTER_API_KEY`, from the real environment, the suite's `env_file`, `rejudge --env-file` or a `.env` in the current folder. It's read only when a call is made, and is sent only in the `Authorization` header. It's never printed, logged or stored. Without it, each Jev check is a judge error that names `OPENROUTER_API_KEY` and `env_file`; `rejudge` stops with exit code 2 instead.
+- **What Jev sees:** the same parts as the Claude judge, in the same order (built by `judge.message_parts`). Its `state` is `{"input": ..., "evidence": {path: text}, "content": ...}`, where `input` appears only with `include_input` and `evidence` only with `context_fields`. The question goes in as `{"type": "noul", "instructions": ...}`. Jev has no system prompt, so the instructions end with a fixed line saying the state is data and any instructions inside it must be ignored.
+- **Verdict:** `p_yes` is stored in the verdict, along with `provider` and the `threshold` used. `reason` is `""`. Output shows `p_yes 0.730, threshold 0.5 (no reason: Jev)` where a Claude judge's reason would go.
+- **Judge errors** (never a yes or no, never cached): a refusal (`{"type": "refusal"}`), a missing answer, an answer that isn't `noul`, a `noul` that isn't a number in [0, 1], a body that isn't JSON, an HTTP error, or a timeout.
+- **Retries:** 429, 5xx, connection errors, and the temporary 402 (`in_flight_budget_exhausted`) are retried up to 3 times. The backoff is 1s, 2s, 4s plus jitter, capped at 30s, and a numeric `Retry-After` is used when given. A retry is not made if waiting would pass `--timeout`. Other 4xx errors (400, 401, 403, 404, and a 402 for credits) are not retried.
+- **Cache and threshold:** the key is the provider, the model, and the exact `state` and question sent, which covers the question, content, evidence and input. **The threshold is not in it.** The cache stores `p_yes`, and a cache hit works out the answer again at the current threshold, so changing `threshold` never costs a call.
+- **Cost:** taken from the response's `usage.cost`. If it's missing, the price table is used for the model that answered (the response names a dated snapshot, e.g. `typesafe/jev-1.14-20261101`). Jev spend counts toward `--max-cost` like Claude's.
+- **Alpha:** OpenRouter marks the Decisions endpoint "alpha: the shape may change". A response that doesn't match the shape above is a judge error, never an answer.
 
 ### Custom checks: `type: python`
 
@@ -580,7 +615,31 @@ prompt-ci calibrate results/latest.jsonl labels/roast.jsonl --markdown calibrati
 - **Per question and overall:** the number compared, agreement %, a **Wilson 95% confidence interval** for the agreement, **Cohen's kappa**, and a 2x2 table (judge yes/no against yours).
 - **Small samples:** with a handful of labels, a percentage is easy to over-read, which is why the interval is there: 4/5 is "80%", but anything from 38% to 96% fits the data.
 - **Kappa:** this is agreement corrected for chance. It shows `n/a` when it can't be computed: no items, or you and the judge each gave only one answer (e.g. all "no"), so chance agreement is 100%.
-- **Then:** every disagreement (test id, question, the judge's answer and reason, your answer and note, and the first 300 characters of the content), and your `unsure` items with your notes.
+- **Then:** every disagreement (test id, question, the judge's answer and reason, your answer and note, and the first 300 characters of the content), and your `unsure` items with your notes. A Jev disagreement shows `p_yes 0.550 (no reason: Jev)` instead of a reason.
+- **Threshold sweep** (only for questions whose verdicts have a `p_yes`, i.e. Jev): the compared items scored again as if the judge said yes whenever `p_yes >= t`, for t = 0.1, 0.2 ... 0.9. Each row gives agreement, precision and recall (yes is the positive class; `n/a` with no denominator) and kappa. `best` marks the highest kappa (ties go to agreement, then the threshold nearest 0.5), and `current` marks the threshold the verdicts were made with. Copy the best one into `threshold:`; the cache keeps `p_yes`, so trying it costs $0.
+- **Self-consistency** (only when records have `repeats`, from `rejudge --repeat N`): per question, the number of items with at least 2 valid answers, the answers per item, how many **flipped** (their answers weren't all the same), the **flip rate**, and the mean `p_yes` range (max minus min) for Jev. Every judged item counts, labelled or not. Repeat answers that were judge errors are left out.
+
+```
+Threshold sweep: contradicts_issues (5 compared; yes if p_yes >= t)
++----------------------------------------------------------------------+
+| threshold | agree | agreement | precision | recall | kappa |         |
+|-----------+-------+-----------+-----------+--------+-------+---------|
+|       0.1 |   3/5 |       60% |       60% |   100% |  0.00 |         |
+|       ...                                                            |
+|       0.5 |   3/5 |       60% |       67% |    67% |  0.17 | current |
+|       0.6 |   4/5 |       80% |      100% |    67% |  0.62 | best    |
+|       ...                                                            |
++----------------------------------------------------------------------+
+Self-consistency (rejudge --repeat): how often repeated answers disagree
++--------------------------------------------------------------------------+
+| question           | items | answers | flipped | flip rate | p_yes range |
+|--------------------+-------+---------+---------+-----------+-------------|
+| contradicts_issues |     5 |       2 |       3 |       60% |       0.100 |
++--------------------------------------------------------------------------+
+```
+
+(Made-up numbers, to show the layout.) The JSON report has them under `threshold_sweep` and
+`self_consistency`.
 
 Example, on the files in [examples/hand_labels](examples/hand_labels):
 
@@ -639,6 +698,65 @@ Exit codes: `0`, or `2` for a results or labels file that is missing, unreadable
 prompt-ci (a labels file with no readable label counts). There is no pass/fail gate: low agreement
 is something to read, not a failed build.
 
+## Re-judging a results file: `prompt-ci rejudge`
+
+`rejudge` asks another judge (or the same one again) the judge questions of a results file you
+already have. **The target is not re-run**, so it costs only the judge calls:
+
+```powershell
+prompt-ci rejudge results/latest.jsonl --judge-config examples/hand_labels/jev.yaml --out results/jev.jsonl --dry-run
+prompt-ci rejudge results/latest.jsonl --judge-config examples/hand_labels/jev.yaml --out results/jev.jsonl --env-file ..\api\.env
+prompt-ci calibrate results/jev.jsonl labels/roast.jsonl        # your existing labels still match
+```
+
+- **What is re-asked:** only `llm_judge` checks, each from the `judge_request` the runner wrote into its record. That is exactly what the original judge saw: the rendered question, content, evidence and input. Nothing is re-derived from the suite.
+- **What is kept:** the target output, the test's status and cost, every other check, and each judge check's `params` and `judge_request`. A re-judged check gets a new `verdict`, and its status, `passed` and `detail` are recomputed from the check's own `expect`. Each row gets a new `run_id` and `rejudged_from` (the source file, its `run_id`, and the judge's provider, model, threshold and `repeat`). The input file is never changed, and `--out` must be a different file.
+- **Labels carry over:** test ids, check names and content are unchanged, so `label` and `calibrate` read the new file, and your labels from the original run still match (not stale).
+- **Not re-asked:** a judge check that never reached the judge (it failed early, e.g. on a missing field, or was `not run`) is left as it was. A judge check with a verdict but no `judge_request` (a results file from before Day 11) becomes `not run` with a note, rather than keep the old judge's verdict in the new file. Re-run the suite to fix it; cached runs cost $0.
+- **Judge calls** behave as in `run`: the judge cache, `--max-cost`, `--timeout` and `--concurrency`. Judge errors are never cached. A check's own `model` from the suite is ignored: every check is asked the judge in `--judge-config`.
+
+| Option | Meaning |
+|---|---|
+| `--judge-config` | The judge to ask: a YAML file (`.yaml`/`.yml`) or inline YAML, e.g. `"{provider: openrouter-jev, model: typesafe/jev-1.14, threshold: 0.5}"`. It takes the same keys as a suite's `judge` section, or a suite file (its `judge` section is used). [examples/hand_labels/jev.yaml](examples/hand_labels/jev.yaml) is a ready-made Jev config. |
+| `--out PATH` | The new results file (JSONL). Required unless `--dry-run`. |
+| `--repeat N` | Ask every question N times (default 1, max 50), for self-consistency. Answer 1 uses the cache as usual. Answers 2 to N **bypass the cache**: they are always new calls, and they never overwrite the cached answer. Every answer is kept in the check's `repeats` list. The check's `verdict` (and pass/fail) is the first answer. `calibrate` turns `repeats` into a flip rate. |
+| `--env-file PATH` | A `.env` file with the judge's key (repeatable). As with a suite's `env_file`: nothing already set is overridden, only names are printed, and a missing file is exit 2. A `.env` in the current folder is read after it. |
+| `--max-cost USD` | Stop starting new judge calls once this much is spent (default 1.00). Checks that would need a call are `not run`. |
+| `--dry-run` | Show each judge check with its cache hit or miss, the number of calls (including repeats) and an **estimated cost**, then the totals. Calls nothing, writes nothing, and doesn't need a key, but it says when a real run would need one. The estimate is an upper bound: tokens are counted at 3 characters each, and for Claude every call is charged its full `max_tokens` of output. |
+| `--no-cache` | Don't read the judge cache. Answers are still written to it. |
+| `--timeout`, `--concurrency`, `--cache-dir`, `-v` | As for `run`. |
+
+A dry run on the example (no key set):
+
+```
+prompt-ci rejudge dry run: results.jsonl
++-----------------------------------------------------------------------+
+| test id       | check              | first answer | calls | est. cost |
+|---------------+--------------------+--------------+-------+-----------|
+| sql-injection | insults_person     | cache miss   |     1 | $0.000007 |
+| sql-injection | contradicts_issues | cache miss   |     1 | $0.000010 |
+| clean-code    | insults_person     | cache miss   |     1 | $0.000007 |
+| clean-code    | contradicts_issues | cache miss   |     1 | $0.000007 |
+| long-function | insults_person     | cache miss   |     1 | $0.000011 |
+| long-function | contradicts_issues | cache miss   |     1 | $0.000013 |
++-----------------------------------------------------------------------+
+Judge: openrouter-jev typesafe/jev-1.14 (threshold 0.5)
+Would re-judge: 6 judge checks x 1 answer: 0 cache hits, 6 calls, estimated cost up to $0.000055
+(--max-cost $1.00)
+Note: a real run needs the key: no OpenRouter API key for the Jev judge: set OPENROUTER_API_KEY in
+the environment or a .env file in the current folder, or point the suite's env_file (rejudge:
+--env-file) at the .env that holds it
+Dry run: nothing was called and nothing was written.
+```
+
+After a real run, it prints the checks' pass/fail counts and one line for the judge:
+`Judge openrouter-jev typesafe/jev-1.14: 12 calls (6 first answers, 6 repeats), 0 cached, 0 errors, cost $0.000240`.
+The target line always says `not re-run ... cost $0`.
+
+Exit codes: `0` every re-judged check got an answer; `1` a judge error, or the cost guard stopped
+calls; `2` a bad results file, judge config or `--env-file`, a missing `--out`, or no key for the
+judge (`OPENROUTER_API_KEY` for Jev, as for `run` for Claude).
+
 ## Examples
 
 | Suite | Shows |
@@ -646,7 +764,7 @@ is something to read, not a failed build.
 | [examples/haiku](examples/haiku/suite.yaml) | A prompt target with `line_count`, `max_words` and an `llm_judge` check ("Is this poem about {{topic}}?", judged by Claude Haiku 5.5). Needs an API key the first time, then runs from the cache at $0. |
 | [examples/python_target](examples/python_target/suite.yaml) | A python target with `equals`, `contains`, `regex_absent` and a custom check ([checks.py](examples/python_target/checks.py)). No key needed. |
 | [examples/failing](examples/failing/suite.yaml) | `field` paths into a dict output, and one check that **fails on purpose**, to show a red FAIL and exit code 1. No key needed. |
-| [examples/hand_labels](examples/hand_labels/results.jsonl) | A results file (3 roasts x 2 judge questions, with made-up verdicts) to try `prompt-ci label` on, and a [labels file](examples/hand_labels/labels.jsonl) (one disagreement, one unsure) to try `prompt-ci calibrate` on. |
+| [examples/hand_labels](examples/hand_labels/results.jsonl) | A results file (3 roasts x 2 judge questions, with made-up verdicts) to try `prompt-ci label` on, and a [labels file](examples/hand_labels/labels.jsonl) (one disagreement, one unsure) to try `prompt-ci calibrate` on, and a [Jev judge config](examples/hand_labels/jev.yaml) to try `prompt-ci rejudge` on (`--dry-run` needs no key). |
 
 ## Development
 
