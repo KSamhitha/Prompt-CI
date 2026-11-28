@@ -139,6 +139,46 @@ def test_changed_question_makes_the_label_stale(tmp_path):
     cal = calibrate(results, labels)
     assert cal.overall.stale == 1 and cal.overall.compared == 0
     assert headline(cal).startswith("No labels to compare yet")
+    assert not cal.question_changed and not any("question changed" in n for n in cal.notes())
+
+
+def reworded(tmp_path):
+    """Three tests labelled under "Old question?"; then the question is reworded, and test "c" also
+    gets new content."""
+    old = [row(t, judge_check("q", f"roast {t}", answer="no", question="Old question?")) for t in "abc"]
+    results = write_jsonl(tmp_path / "r.jsonl", old)
+    labels = label(results, tmp_path / "l.jsonl", {("a", "q"): "no", ("b", "q"): "yes", ("c", "q"): "no"})
+    new = [row(t, judge_check("q", "new roast c" if t == "c" else f"roast {t}", answer="no", question="New question?"))
+           for t in "abc"]
+    write_jsonl(results, new)
+    return results, labels
+
+
+def test_allow_question_change_keeps_labels_when_only_the_question_changed(tmp_path):
+    results, labels = reworded(tmp_path)
+    cal = calibrate(results, labels, allow_question_change=True)
+    s = cal.overall
+    assert (s.compared, s.agree, s.stale) == (2, 1, 1)  # "c" changed content too: still stale
+    [d] = cal.disagreements
+    assert (d.test_id, d.question) == ("b", "New question?")  # the current wording is shown
+    assert cal.question_changed == {"q": 2}
+    assert "q: question changed since labelling: 2 labels used (--allow-question-change)" in cal.notes()
+    data = cal.to_json()
+    assert data["allow_question_change"] is True and data["question_changed"] == {"q": 2}
+
+
+def test_without_the_flag_a_reworded_question_is_still_stale(tmp_path):
+    results, labels = reworded(tmp_path)
+    cal = calibrate(results, labels)
+    assert (cal.overall.compared, cal.overall.stale) == (0, 3)
+    assert cal.question_changed == {} and cal.to_json()["allow_question_change"] is False
+
+
+def test_allow_question_change_with_an_unchanged_question_adds_no_note(tmp_path):
+    results, answers = table_results(tmp_path, {"yy": 2, "nn": 1})
+    cal = calibrate(results, label(results, tmp_path / "l.jsonl", answers), allow_question_change=True)
+    assert cal.overall.compared == 3 and not cal.question_changed
+    assert not any("question changed" in n for n in cal.notes())
 
 
 def test_labels_for_tests_not_in_the_results_file_are_reported(tmp_path):
@@ -248,6 +288,17 @@ def test_cli_exit_2_for_bad_files(tmp_path):
         res = invoke(*args)
         assert res.exit_code == 2, res.output
         assert "Error:" in res.output
+
+
+def test_cli_allow_question_change(tmp_path):
+    results, labels = reworded(tmp_path)
+    res = invoke(results, labels)
+    assert res.exit_code == 0 and "No labels to compare yet" in res.output
+    assert "question changed" not in res.output
+    res = invoke(results, labels, "--allow-question-change")
+    assert res.exit_code == 0, res.output
+    assert "Judge agrees with you on 1/2" in res.output
+    assert "question changed since labelling: 2 labels used" in " ".join(res.output.split())
 
 
 def test_cli_exit_0_even_when_the_judge_disagrees_everywhere(tmp_path):

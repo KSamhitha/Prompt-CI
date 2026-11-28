@@ -186,11 +186,14 @@ class Labels:
                 labels.bad_lines += 1  # e.g. a line cut short by a crash: ignored, never fatal
         return labels
 
-    def state(self, item: Item) -> str:
+    def state(self, item: Item, *, ignore_question: bool = False) -> str:
+        """The item's label state. With `ignore_question` (calibrate --allow-question-change) a
+        reworded question doesn't make the label stale; changed content still does."""
         rec = self.latest.get(item.key)
         if rec is None:
             return LEFT
-        if rec.get("question_hash") != item.question_hash or rec.get("content_hash") != item.content_hash:
+        if rec.get("content_hash") != item.content_hash or \
+                (not ignore_question and rec.get("question_hash") != item.question_hash):
             return STALE
         return {"yes": LABELLED, "no": LABELLED, "unsure": UNSURE, SKIP: SKIPPED}.get(rec.get("answer"), LEFT)
 

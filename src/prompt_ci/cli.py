@@ -146,11 +146,12 @@ def calibrate_cmd(
     labels: Annotated[Path, typer.Argument(metavar="LABELS.jsonl", help="Your labels, from prompt-ci label.")],
     markdown: Annotated[Path | None, typer.Option("--markdown", help="Also write a markdown report.")] = None,
     json_out: Annotated[Path | None, typer.Option("--json", help="Also write the numbers and cases as JSON.")] = None,
+    allow_question_change: Annotated[bool, typer.Option("--allow-question-change", help="Keep labels whose judge question was reworded (match on test id, check name and content only).")] = False,
 ) -> None:
     """Compare the judge's answers with your hand labels: agreement, 95% CI, Cohen's kappa, disagreements."""
     console = Console()
     try:
-        cal = calibrate(results, labels)
+        cal = calibrate(results, labels, allow_question_change=allow_question_change)
     except CalibrateError as e:
         console.print(f"[bold red]Error:[/bold red] {escape(str(e))}", highlight=False)
         raise typer.Exit(EXIT_INVALID)

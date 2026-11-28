@@ -33,7 +33,7 @@ prompt-ci run SUITE.yaml [--no-cache] [--out results/] [--max-cost 1.00] [--only
                          [--timeout 60] [--concurrency 5] [--cache-dir .prompt-ci-cache] [--no-env-file] [-v]
 prompt-ci compare BASELINE.json NEW.json [--markdown report.md] [--warn-only CHECK_TYPE ...] [--max-drop 0.0]
 prompt-ci label RESULTS.jsonl --out LABELS.jsonl [--status] [--check-type llm_judge] [--only-question TEXT] [--seed 11]
-prompt-ci calibrate RESULTS.jsonl LABELS.jsonl [--markdown report.md] [--json report.json]
+prompt-ci calibrate RESULTS.jsonl LABELS.jsonl [--markdown report.md] [--json report.json] [--allow-question-change]
 ```
 
 `compare` is described in [Comparing runs](#comparing-runs-prompt-ci-compare), `label` in
@@ -575,6 +575,7 @@ prompt-ci calibrate results/latest.jsonl labels/roast.jsonl --markdown calibrati
 
 - **What is compared:** the judge's **answer** (yes/no) with yours, not pass/fail (which also depends on `expect`).
 - **Matching:** labels are matched to judge checks by test id and check name, exactly as `label` keys them. A label whose question hash or content hash no longer matches is **stale**: it's counted, never used.
+- **Reworded a question?** Your labels answer your own rules, not the judge's wording, so `--allow-question-change` keeps them: labels are matched on test id, check name and content hash only. A changed content hash still makes a label stale. For each question whose text differs from the one you labelled, a note says `question changed since labelling: N labels used`, and the JSON report has the counts under `question_changed`. Without the flag, a reworded question makes its labels stale as before. A check with no `name` is keyed by its (shortened) question, so rewording it can change the check name and its labels no longer match at all; give judge checks a `name` if you plan to reword them.
 - **Left out of agreement** (each counted, per question and overall): your `unsure` labels, skipped items, stale labels, **judge errors** (the judge gave no yes/no) and unlabelled checks. Labels for checks that aren't in the results file are listed in a note.
 - **Per question and overall:** the number compared, agreement %, a **Wilson 95% confidence interval** for the agreement, **Cohen's kappa**, and a 2x2 table (judge yes/no against yours).
 - **Small samples:** with a handful of labels, a percentage is easy to over-read, which is why the interval is there: 4/5 is "80%", but anything from 38% to 96% fits the data.

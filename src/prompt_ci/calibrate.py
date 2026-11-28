@@ -2,7 +2,9 @@
 
 Labels (from `prompt-ci label`) are matched to judge checks by (test id, check name), the same keys
 and hashes `label` uses. A label whose question hash or content hash no longer matches is stale: it
-is counted, never used. The judge's ANSWER (yes/no) is compared with mine, not pass/fail (which
+is counted, never used. With --allow-question-change only the content hash must match (my labels
+answer my own rules, not the judge's wording); labels used despite a reworded question are counted
+per question and reported in a note. The judge's ANSWER (yes/no) is compared with mine, not pass/fail (which
 also depends on `expect`).
 
 Each judged check falls in exactly one bucket, tried in this order: unlabelled, stale, skipped,
@@ -153,13 +155,21 @@ class Calibration:
     no_request: int = 0
     not_asked: int = 0
     bad_lines: int = 0
+    allow_question_change: bool = False
+    question_changed: dict[str, int] = field(default_factory=dict)  # by check name: labels used despite a reworded question
 
     def notes(self) -> list[str]:
         out = []
+        for name, n in self.question_changed.items():
+            out.append(f"{name}: question changed since labelling: {_n(n, 'label')} used (--allow-question-change)")
         if self.orphans:
             tests = sorted({t for t, _ in self.orphans})
             shown = ", ".join(tests[:10]) + (f", ... ({len(tests) - 10} more)" if len(tests) > 10 else "")
-            out.append(f"{_n(len(self.orphans), 'label')} for checks not in {self.results_name} (not used): {shown}")
+            note = f"{_n(len(self.orphans), 'label')} for checks not in {self.results_name} (not used): {shown}"
+            if self.allow_question_change:
+                note += (". A check without a `name` is keyed by its question: give it a `name` so its labels"
+                         " survive rewording.")
+            out.append(note)
         if self.no_request:
             out.append(f"{_n(self.no_request, 'judge check')} can't be matched: the results file predates "
                        "judge_request. Re-run the suite (cached runs cost $0).")
@@ -178,7 +188,9 @@ class Calibration:
                 "labels_not_in_results": [{"test_id": t, "check": c} for t, c in self.orphans],
                 "judge_checks_without_request": self.no_request,
                 "judge_checks_not_asked": self.not_asked,
-                "unreadable_label_lines": self.bad_lines}
+                "unreadable_label_lines": self.bad_lines,
+                "allow_question_change": self.allow_question_change,
+                "question_changed": dict(self.question_changed)}
 
 
 def content_start(item: Item, limit: int = CONTENT_CHARS) -> str:
@@ -186,7 +198,7 @@ def content_start(item: Item, limit: int = CONTENT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "..."
 
 
-def calibrate(results: Path, labels_path: Path) -> Calibration:
+def calibrate(results: Path, labels_path: Path, *, allow_question_change: bool = False) -> Calibration:
     try:
         loaded = load_items(results)  # same items, keys and hashes as `prompt-ci label`
         verdicts = {(row["test_id"], name): check.get("verdict")
@@ -200,7 +212,7 @@ def calibrate(results: Path, labels_path: Path) -> Calibration:
         raise CalibrateError(f"{labels_path.name} has no labels; is this a file from prompt-ci label?")
 
     cal = Calibration(results.name, labels_path.name, no_request=loaded.no_request, not_asked=loaded.not_asked,
-                      bad_lines=labels.bad_lines)
+                      bad_lines=labels.bad_lines, allow_question_change=allow_question_change)
     keys = {it.key for it in loaded.items}
     cal.orphans = sorted(k for k in labels.latest if k not in keys)
     for name in sorted({it.check for it in loaded.items}):
@@ -209,8 +221,10 @@ def calibrate(results: Path, labels_path: Path) -> Calibration:
     for it in sorted(loaded.items, key=lambda i: (i.check, i.test_id)):
         verdict = verdicts.get(it.key) or {}
         judge = verdict.get("answer")
-        state = labels.state(it)
+        state = labels.state(it, ignore_question=allow_question_change)
         rec = labels.latest.get(it.key) or {}
+        if state not in (LEFT, STALE) and rec.get("question_hash") != it.question_hash:  # only with the flag
+            cal.question_changed[it.check] = cal.question_changed.get(it.check, 0) + 1
         bucket = {LEFT: "unlabelled", STALE: "stale", SKIPPED: "skipped", UNSURE: "unsure"}.get(state)
         if bucket is None:  # LABELLED: a yes or no from me
             bucket = "compared" if judge in ("yes", "no") else "judge_errors"
