@@ -11,6 +11,25 @@ You write a suite in YAML: a **target** (a prompt template sent to Claude, or a 
 - runs **checks** (assertions) on every output, cached or not, and says pass or fail;
 - can ask a **judge model** narrow yes/no questions about an output (`llm_judge`), with its own cache and cost line. The judge is Claude or TypeSafe's Jev (see [Second judge: Jev](#second-judge-jev)), and `prompt-ci rejudge` re-asks an existing results file's judge questions with another judge without re-running the target.
 
+## Used in practice: Code Roaster
+
+[Code Roaster](https://github.com/KSamhitha/Code-Roaster), a separate repo, roasts code and grounds every claim in linter findings. Prompt CI tests its whole roast pipeline (linters, Claude, verification) as a `type: python` target:
+
+- **What is checked:** 48 cases (clean code, planted bugs, huge and near-empty files, non-code text, prompt-injection attempts). Each case has rule checks (custom checks against the expected linter rules, planted-bug lines and score range, plus word limits) and `llm_judge` checks (does the roast insult the author, contradict the issues list, give actionable fixes?).
+- **CI on pull requests:** the suite runs on labelled PRs, and `prompt-ci compare --warn-only llm_judge` posts the report against a committed baseline as a PR comment. With every roast and verdict cached, a PR run costs $0.
+- **Calibrating the judge:** every judge check was hand-labelled with `prompt-ci label`, scored with `prompt-ci calibrate`, then re-asked with a second judge (Jev) through `prompt-ci rejudge`, without re-running a single roast.
+
+Headline numbers, from that project:
+
+| | |
+|---|---|
+| All checks passed (CI baseline) | 445/454 (98.0%) |
+| Full run with nothing cached / PR run from the cache | $0.96 / $0 |
+| Checks that flipped between two identical runs | 1 of 323 rule checks vs 6 of 131 judge checks |
+| Judge agreement with hand labels (kappa), after rewording the questions | about 0 → 0.48 and 0.45 |
+
+See the [Results section](https://github.com/KSamhitha/Code-Roaster#results) of Code Roaster's README, and its [JUDGES.md](https://github.com/KSamhitha/Code-Roaster/blob/main/evals/labels/JUDGES.md) (Claude vs Jev, and a hybrid of the two).
+
 ## 30-second quickstart (PowerShell)
 
 ```powershell
