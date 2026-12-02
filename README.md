@@ -30,6 +30,20 @@ Headline numbers, from that project:
 
 See the [Results section](https://github.com/KSamhitha/Code-Roaster#results) of Code Roaster's README, and its [JUDGES.md](https://github.com/KSamhitha/Code-Roaster/blob/main/evals/labels/JUDGES.md) (Claude vs Jev, and a hybrid of the two).
 
+![Code Roaster judge study: agreement with hand labels, cost and latency for Claude Haiku, Jev and a hybrid](https://raw.githubusercontent.com/KSamhitha/Code-Roaster/main/docs/images/judge-study.png)
+
+*Judge study: Claude agrees with the hand labels best; Jev is about 4x cheaper and 10x faster.*
+
+![prompt-ci compare report posted as a PR comment](https://raw.githubusercontent.com/KSamhitha/Code-Roaster/main/docs/images/ci-pr-comment.png)
+
+*What a run-evals PR gets*
+
+A deliberately weakened prompt was caught in CI: 6 regressions, and the pass-rate gate failed ([PR #2](https://github.com/KSamhitha/Code-Roaster/pull/2), [write-up](https://github.com/KSamhitha/Code-Roaster/blob/main/docs/regression-demo.md)).
+
+### Known limitations / next
+
+- `compare` doesn't flag new failing checks inside tests that were already failing (found in the PR #2 demo). See [regression-demo.md](https://github.com/KSamhitha/Code-Roaster/blob/main/docs/regression-demo.md) for the proposed fix.
+
 ## 30-second quickstart (PowerShell)
 
 ```powershell
